@@ -34,7 +34,10 @@
 <a href="https://github.com/kele551/iptv-shell/issues"><img alt="Issues" src="https://img.shields.io/badge/%F0%9F%90%9E_%E5%8F%8D%E9%A6%88-%E6%8F%90Issue-0969da?style=flat-square&labelColor=3d4552"></a>
 <a href="#sponsor"><img alt="Sponsor" src="https://img.shields.io/badge/%E2%98%95_%E8%B5%9E%E8%B5%8F-%E8%AF%B7%E5%96%9D%E5%92%96%E5%95%A1-ff69b4?style=flat-square&labelColor=3d4552"></a>
 
-<p>📺 <b>IPTV 外壳</b>　·　把你家的电视频道，搬到电脑上看</p>
+<p>📺 <b>IPTV 外壳</b>　·　<b>把你家的电视频道，搬到电脑上看</b></p>
+
+<p>家里开通了 IPTV、或手上有能用的频道地址（m3u / xmltv 清单），它把频道整理成<b>直播台表 + 三色节目单 + 点播海报墙</b>，点一下交给你电脑上已装的 <b>mpv / VLC / PotPlayer</b> 播放。<br>
+<b>它本身不带任何频道，也不自带播放器。</b></p>
 
 <p>作者 <b>海风（kele551）</b>　·　<a href="https://github.com/kele551/iptv-shell">GitHub</a>　·　<a href="https://kele551.github.io/iptv-shell/">官网</a></p>
 </div>
