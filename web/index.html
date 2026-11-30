@@ -19,15 +19,15 @@ html{color-scheme:dark;background:var(--bg)}
 body{background:var(--bg);color:var(--ink);font:var(--fs-base)/var(--lh-base) "Manrope","Geist","Microsoft YaHei","PingFang SC",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
 button,input,textarea{font-family:inherit}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-header{display:flex;align-items:center;gap:var(--sp-300);padding:var(--sp-200) var(--sp-300);background:var(--bg-1);border-bottom:1px solid var(--line)}
+header{display:flex;align-items:center;gap:var(--sp-300);padding:var(--sp-200) var(--sp-300);background:var(--bg-1);border-bottom:1px solid var(--line);position:relative;z-index:5;box-shadow:0 10px 28px rgba(0,0,0,.26)}
 h1{font-size:var(--fs-xl);line-height:var(--lh-xl);font-weight:600;letter-spacing:0}
 h1 i{color:var(--blue);font-style:normal;font-weight:400}
 .badge{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-3)}
-.tabs{display:flex;gap:var(--sp-50);margin-left:auto;background:var(--bg);padding:var(--sp-50);border-radius:var(--r-md);border:1px solid var(--line)}
-.tab{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:500;padding:var(--sp-75) var(--sp-300);border-radius:var(--r-sm);cursor:pointer;color:var(--ink-3);transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease)}
+.tabs{display:flex;gap:var(--sp-50);margin-left:auto;background:var(--bg);padding:var(--sp-50);border-radius:var(--r-full);border:1px solid var(--line);box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+.tab{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:500;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:var(--sp-100) var(--sp-300);border-radius:var(--r-full);cursor:pointer;color:var(--ink-3);transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease)}
 .tab:hover{background:var(--bg-2);color:var(--ink)}
 .tab:active{transform:scale(.98)}
-.tab.on{background:var(--blue-cta);color:#fff}
+.tab.on{background:var(--blue-cta);color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.38)}
 main{flex:1;display:flex;min-height:0}
 aside{width:212px;flex:none;background:var(--bg-1);border-right:1px solid var(--line);overflow:auto;padding:var(--sp-100) var(--sp-75)}
 .sect{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);letter-spacing:1px;margin:var(--sp-200) var(--sp-75) var(--sp-75)}
@@ -45,7 +45,7 @@ input:focus{border-color:var(--blue)}
 .hint{color:var(--ink-4);font-size:var(--fs-xs);line-height:var(--lh-xs)}
 .list{flex:1;overflow:auto;padding:var(--sp-100) var(--sp-200) var(--sp-800)}
 .row{display:flex;align-items:center;gap:var(--sp-200);padding:var(--sp-100) var(--sp-200);margin-bottom:var(--sp-75);border-radius:var(--r-lg);cursor:pointer;background:var(--bg-1);border:1px solid var(--line-soft);content-visibility:auto;contain-intrinsic-size:auto 64px;transition:background-color var(--dur) var(--ease),border-color var(--dur) var(--ease),transform var(--dur) var(--ease)}
-.row:hover{background:var(--bg-2);border-color:var(--blue-deep)}
+.row:hover{background:var(--bg-2);border-color:var(--blue-deep);transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.28)}
 .row:active{transform:scale(.98)}
 .row .num{width:40px;flex:none;color:var(--blue);font-weight:600;font-variant-numeric:tabular-nums;font-size:var(--fs-xs);line-height:var(--lh-xs);text-align:center;background:var(--bg);border:1px solid var(--bg-3);border-radius:var(--r-sm);padding:2px 0}
 .row .main{min-width:0;flex:1}
@@ -86,11 +86,12 @@ input:focus{border-color:var(--blue)}
 .past .t{color:var(--ink-4)}
 .p.past{opacity:.7}
 .list.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:var(--sp-200) var(--sp-100);align-content:start;padding:var(--sp-200) var(--sp-200) var(--sp-800)}
-.card{cursor:pointer;min-width:0}
-.card .poster{position:relative;aspect-ratio:2/3;border-radius:var(--r-lg);overflow:hidden;background:var(--bg-2);border:1px solid var(--line);transition:border-color var(--dur) var(--ease),transform var(--dur-layout) var(--ease)}
+.card{cursor:pointer;min-width:0;transform-origin:center;transition:transform var(--dur) var(--ease)}
+.card:hover{transform:translateY(-4px) scale(1.035)}
+.card .poster{position:relative;aspect-ratio:2/3;border-radius:var(--r-xl);overflow:hidden;background:var(--bg-2);border:1px solid var(--line);transition:border-color var(--dur) var(--ease),transform var(--dur) var(--ease),box-shadow var(--dur) var(--ease),border-radius var(--dur) var(--ease)}
 .card .poster img{width:100%;height:100%;object-fit:cover;display:block}
 .card .poster .ph{display:flex;align-items:center;justify-content:center;height:100%;color:var(--ink-4);font-size:var(--fs-xs)}
-.card:hover .poster{border-color:var(--blue);transform:translateY(-2px)}
+.card:hover .poster{border-color:var(--blue);transform:translateY(-2px);box-shadow:0 16px 36px rgba(0,0,0,.5)}
 .card .cname{margin-top:var(--sp-100);font-size:var(--fs-base);line-height:var(--lh-base);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .cmeta{margin-top:var(--sp-50);font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .star{position:absolute;right:var(--sp-75);top:var(--sp-75);width:24px;height:24px;line-height:24px;text-align:center;border-radius:var(--r-full);background:rgba(0,0,0,.72);color:var(--ink-3);font-size:var(--fs-sm)}
@@ -112,8 +113,7 @@ input:focus{border-color:var(--blue)}
 .epg .lg i.a{background:#123a5e;border:1px solid var(--blue)}
 .epg .lg i.b{background:#0f2a1e;border:1px solid var(--green-2)}
 .epg .lg i.c{background:var(--bg-2);border:1px solid var(--ink-4)}
-.dlg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;z-index:60;padding:var(--sp-400) var(--sp-300)}
-.dlg.on{display:flex;align-items:center;justify-content:center}
+.dlg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;z-index:60;padding:var(--sp-400) var(--sp-300)}
 .dlg .box{width:min(880px,96vw);max-height:86vh;overflow:auto;background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--r-xl)}
 .dlg .pic{height:300px;background:var(--bg-deep);position:relative;overflow:hidden}
 .dlg .pic .bgi{position:absolute;inset:-10px;background:center/cover no-repeat;filter:blur(20px) brightness(.42);z-index:0}
@@ -173,7 +173,7 @@ input:focus{border-color:var(--blue)}
 }
 @media (prefers-reduced-motion:reduce){
   *{transition-duration:0ms!important;animation-duration:0ms!important}
-  .card:hover .poster,.btn:active,.tab:active,.cat:active,.row:active,.agent:active{transform:none}
+  .card:hover,.card:hover .poster,.btn:active,.tab:active,.cat:active,.row:active,.agent:active{transform:none}
 }
 /* 签址凭证失效提示（原生 dialog，不要再叠 role/aria-modal/焦点陷阱） */
 #tokWarn{width:min(760px,94vw);max-height:86vh;margin:auto;padding:0;background:var(--bg-1);color:var(--ink);border:1px solid var(--bg-3);border-radius:var(--r-xl);overflow:auto}
@@ -194,8 +194,54 @@ input:focus{border-color:var(--blue)}
 #tokWarn .btn.ghost:hover{background:var(--bg-3);color:var(--ink)}
 .tw{position:relative;display:inline-flex}
 .tip{position:absolute;left:0;right:0;top:calc(100% + var(--sp-50));text-align:center;color:var(--green);font-size:var(--fs-xs);line-height:var(--lh-xs);opacity:0;transition:opacity var(--dur) var(--ease);pointer-events:none}
+/* 滚动条走主题色（12.7「浏览器表面」） */
+aside,.list,#epgBody,.twText{scrollbar-width:thin;scrollbar-color:var(--bg-3) transparent}
+aside::-webkit-scrollbar,.list::-webkit-scrollbar,#epgBody::-webkit-scrollbar,.twText::-webkit-scrollbar{width:10px;height:10px}
+aside::-webkit-scrollbar-thumb,.list::-webkit-scrollbar-thumb,#epgBody::-webkit-scrollbar-thumb,.twText::-webkit-scrollbar-thumb{background:var(--bg-3);border-radius:var(--r-full);border:2px solid var(--bg-1)}
+aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-scrollbar-track,.twText::-webkit-scrollbar-track{background:transparent}
+/* 切换页签或分类时列表轻微淡入上移（Depth：动效表达层级，reduced-motion 下自动归零） */
+#list.fadein{animation:fadeUp 380ms var(--ease)}
+@keyframes fadeUp{from{opacity:.5;transform:translateY(8px)}to{opacity:1;transform:none}}
+/* 列表内键盘选中（方向键移动，回车播放） */
+.row.kbd,.card.kbd{outline:2px solid var(--blue);outline-offset:-2px;background:var(--bg-2)}
+/* 线条图标（1.9px 圆头，替代 Unicode 符号；12.7 要求不用字符顶替图标） */
+.ico{display:inline-block;width:1.05em;height:1.05em;vertical-align:-.16em;flex:none}
+.ico-lg{width:18px;height:18px;vertical-align:middle}
+/* 圆形/方形图标容器里改为 flex 居中，SVG 不跟基线走 */
+.card .star,.card .play{display:flex;align-items:center;justify-content:center;line-height:normal}
+.card .star .ico{width:16px;height:16px}
+.card .play .ico{width:18px;height:18px;vertical-align:middle}
+.dlg .x2{display:flex;align-items:center;justify-content:center;line-height:normal}
+.dlg .x2 .ico{width:18px;height:18px}
+.cat .arw{display:inline-flex;align-items:center;justify-content:center;width:14px;vertical-align:middle}
+.cat .arw .ico{width:12px;height:12px}
+/* ===== 苹果交互精髓（§12.8）：即时反馈、弹簧节奏、从触发点展开、滚动渐隐 ===== */
+:root{--ease-spring:cubic-bezier(.32,1.55,.5,1)}
+/* 按下立刻收缩，松手按弹簧回位，比统一 300ms 跟手 */
+.tab,.cat,.row,.agent,.btn,.dlg .btn{transition:transform 150ms var(--ease-spring),background-color 150ms var(--ease),box-shadow 200ms var(--ease),border-color 160ms var(--ease)}
+.tab:active,.cat:active,.row:active,.agent:active,.btn:active,.dlg .btn:active,.card:active{transform:scale(.972)}
+/* 列表滚动：平滑 + 上下边缘渐隐，内容不被硬边切断 */
+#list{scroll-behavior:smooth;-webkit-mask-image:linear-gradient(180deg,transparent 0,#000 20px,#000 calc(100% - 26px),transparent 100%);mask-image:linear-gradient(180deg,transparent 0,#000 20px,#000 calc(100% - 26px),transparent 100%)}
+/* 卡片：弹簧放大，海报阴影跟着浮起 */
+.card{transition:transform 200ms var(--ease-spring)}
+.card .poster{transition:transform 200ms var(--ease-spring),box-shadow 240ms var(--ease),border-color 180ms var(--ease),border-radius 240ms var(--ease)}
+/* 弹窗：背景淡入 + 内容从点击位置长出（transform-origin 由 JS 按点击点设置） */
+.dlg{opacity:0;visibility:hidden;backdrop-filter:blur(3px);transition:opacity 200ms var(--ease),visibility 0s linear 200ms}
+.dlg.on{opacity:1;visibility:visible;transition:opacity 240ms var(--ease),visibility 0s}
+.dlg .box,.dlg .abox{transform:scale(.93);opacity:0;transform-origin:50% 50%;will-change:transform;transition:transform 340ms var(--ease-spring),opacity 200ms var(--ease)}
+.dlg.on .box,.dlg.on .abox{transform:scale(1);opacity:1}
+/* 焦点可见：蓝环，带过渡不硬闪 */
+.tab:focus-visible,.cat:focus-visible,.row:focus-visible,.card:focus-visible,.agent:focus-visible,.btn:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
 </style>
 </head><body>
+<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false">
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="M8.6 5.6l10.4 6.4-10.4 6.4z" fill="currentColor"/></symbol>
+<symbol id="i-star" viewBox="0 0 24 24"><path d="M12 4.4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+<symbol id="i-star-on" viewBox="0 0 24 24"><path d="M12 4.4l2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="M9.5 6.5l5.5 5.5-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="M6.5 9.5l5.5 5.5 5.5-5.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
 <header>
   <h1>__TITLE__ <i>· __SUB__</i></h1>
   <div class="badge" id="st">连接中…</div>
@@ -210,7 +256,7 @@ input:focus{border-color:var(--blue)}
     <div class="list" id="list"></div>
   </section>
   <aside class="epg" id="epg">
-    <div class="hd"><div class="n" id="epgName">节目单</div><div class="x" id="epgX">✕</div></div>
+    <div class="hd"><div class="n" id="epgName">节目单</div><div class="x" id="epgX"><svg class="ico ico-lg"><use href="#i-x"/></svg></div></div>
     <div class="lg"><span><i class="a"></i>正在播</span><span><i class="b"></i>待播</span><span><i class="c"></i>已播</span></div>
     <div class="body" id="epgBody"></div>
   </aside>
@@ -218,7 +264,7 @@ input:focus{border-color:var(--blue)}
 <div class="toast" id="toast"></div>
 <div class="dlg" id="adlg">
   <div class="abox">
-    <div class="x2" id="adlgX">✕</div>
+    <div class="x2" id="adlgX"><svg class="ico ico-lg"><use href="#i-x"/></svg></div>
     <h2>把这一句复制给你的智能体</h2>
     <p>整段粘进智能体对话框，它会自己在这台电脑上跑探路、找直播和点播数据流，接进外壳、跑快检、装到桌面。</p>
     <textarea id="aTxt" readonly>请帮我把这个 IPTV 外壳装到你这台电脑上，再接上这台电脑所在的网络。
@@ -242,7 +288,7 @@ input:focus{border-color:var(--blue)}
 </div>
 <div class="dlg" id="dlg">
   <div class="box">
-    <div class="pic" id="dlgPic"><div class="x2" id="dlgX">✕</div><div class="bgi" id="dlgBgi"></div><div class="poster" id="dlgPoster"></div><div class="mask"></div><div class="t1" id="dlgName"></div></div>
+    <div class="pic" id="dlgPic"><div class="x2" id="dlgX"><svg class="ico ico-lg"><use href="#i-x"/></svg></div><div class="bgi" id="dlgBgi"></div><div class="poster" id="dlgPoster"></div><div class="mask"></div><div class="t1" id="dlgName"></div></div>
     <div class="body">
       <div class="meta" id="dlgMeta"></div>
       <div class="tags" id="dlgTags"></div>
@@ -250,8 +296,8 @@ input:focus{border-color:var(--blue)}
       <div class="line" id="dlgAct"></div>
       <div class="desc" id="dlgDesc"></div>
       <div class="acts">
-        <button class="btn" id="dlgPlay">▶ 播放</button>
-        <button class="btn ghost" id="dlgFav">☆ 收藏</button>
+        <button class="btn" id="dlgPlay"><svg class="ico"><use href="#i-play"/></svg> 播放</button>
+        <button class="btn ghost" id="dlgFav"><svg class="ico"><use href="#i-star"/></svg> 收藏</button>
         <button class="btn ghost" id="dlgClose">关闭</button>
       </div>
     </div>
@@ -310,7 +356,7 @@ async function openEpg(code,name){
     if(el) $('epgBody').scrollTop=Math.max(0,el.offsetTop-120);
     const btn=document.createElement('div');
     btn.className='p';btn.style.marginTop='6px';
-    btn.innerHTML='<div class="t">▶</div><div class="m" style="color:var(--blue)">现在就看这台</div>';
+    btn.innerHTML='<div class="t"><svg class="ico ico-lg"><use href="#i-play"/></svg></div><div class="m" style="color:var(--blue)">现在就看这台</div>';
     btn.onclick=()=>play('/ch/'+code+'.m3u8',name);
     $('epgBody').appendChild(btn);
   }catch(e){$('epgBody').innerHTML='<div class="empty">节目单读取失败。</div>';}
@@ -391,7 +437,7 @@ function openReplay(code,name){
       name+' · '+(rpData&&rpData.date||'')+' 回看');
   });
   const btn=document.createElement('div');btn.className='p';
-  btn.innerHTML='<div class="t">▶</div><div class="m" style="color:var(--blue)">看直播</div>';
+  btn.innerHTML='<div class="t"><svg class="ico ico-lg"><use href="#i-play"/></svg></div><div class="m" style="color:var(--blue)">看直播</div>';
   btn.onclick=()=>play('/ch/'+code+'.m3u8',name);
   $('epgBody').appendChild(btn);
   const el=$('epgBody').querySelector('.p.now')||$('epgBody').querySelector('.p.past');
@@ -539,7 +585,7 @@ function drawCats(){
       const d=bands[t], open=!!openTypes[t];
       const par=document.createElement('div');
       par.className='cat par'+((vodType===t&&!vodFk&&!vodBand)?' on':'');
-      par.innerHTML='<em><i class="arw">'+(open?'▾':'▸')+'</i>'+esc(t)+'</em><b>'+(d.all||0)+'</b>';
+      par.innerHTML='<em><i class="arw">'+(open?'<svg class="ico"><use href="#i-down"/></svg>':'<svg class="ico"><use href="#i-right"/></svg>')+'</i>'+esc(t)+'</em><b>'+(d.all||0)+'</b>';
       par.onclick=()=>{
         if(vodType===t&&open&&!vodBand&&!vodFk) delete openTypes[t]; else openTypes[t]=1;
         vodType=t;vodBand='';vodFk=false;vodSort='';vodTag='';cat='@全部';drawCats();loadVodPage(true);
@@ -610,7 +656,7 @@ function drawList(){
       const fav=favLive.includes('live:'+c.code);
       rows.push('<div class="row" data-p="/ch/'+c.code+'.m3u8" data-t="'+esc(c.name)+'" data-k="live:'+c.code+'" data-kind="live">'
         +'<div class="num">'+esc(c.num)+'</div>'
-        +'<div class="star'+(fav?' on':'')+'" data-f="live:'+c.code+'">'+(fav?'★':'☆')+'</div>'
+        +'<div class="star'+(fav?' on':'')+'" data-f="live:'+c.code+'">'+(fav?'<svg class="ico"><use href="#i-star-on"/></svg>':'<svg class="ico"><use href="#i-star"/></svg>')+'</div>'
         +'<div class="main"><div class="n">'+esc(c.name)+'</div>'
         +'<div class="s">'+(c.cur?esc(c.cur)+'　'+esc(c.cur_start||'')+'-'+esc(c.cur_end||''):'（暂无节目单）')+'</div>'+progress(c)+'</div>'
         +'<div class="nx">'+(c.next
@@ -688,8 +734,8 @@ function vRow(v,key){
   const pic=v.img?'/poster?u='+encodeURIComponent(v.img):'';
   return '<div class="card" data-p="/vod/'+v.pid+'/'+v.cid+'.m3u8" data-t="'+esc(v.name)+'" data-k="'+key+'" data-kind="vod">'
     +'<div class="poster">'+(pic?'<img loading="lazy" src="'+pic+'" alt="">':'<div class="ph">无海报</div>')
-    +'<div class="star'+(fav?' on':'')+'" data-f="'+key+'" data-t="'+esc(v.name)+'">'+(fav?'★':'☆')+'</div>'
-    +'<div class="play">▶</div></div>'
+    +'<div class="star'+(fav?' on':'')+'" data-f="'+key+'" data-t="'+esc(v.name)+'">'+(fav?'<svg class="ico"><use href="#i-star-on"/></svg>':'<svg class="ico"><use href="#i-star"/></svg>')+'</div>'
+    +'<div class="play"><svg class="ico"><use href="#i-play"/></svg></div></div>'
     +'<div class="cname">'+esc(v.name)+'</div>'
     +'<div class="cmeta">'+[(v.type&&v.type!=='电影')?v.type:'',(+v.vol>1)?('全'+v.vol+'集'):'',v.year,v.res].filter(Boolean).map(esc).join(' · ')+'</div></div>';
 }
@@ -715,16 +761,23 @@ function openDetail(v,key){
             :(v.img?'/poster?u='+encodeURIComponent(v.img):'');
   $('dlgBgi').style.backgroundImage=pic?('url("'+pic+'")'):'';
   $('dlgPoster').style.backgroundImage=pic?('url("'+pic+'")'):'';
-  $('dlgFav').textContent=(key&&favVod[key])?'★ 已收藏':'☆ 收藏';
-  $('dlgPlay').textContent='▶ 播放';
+  $('dlgFav').innerHTML=(key&&favVod[key])?'<svg class="ico"><use href="#i-star-on"/></svg> 已收藏':'<svg class="ico"><use href="#i-star"/></svg> 收藏';
+  $('dlgPlay').innerHTML='<svg class="ico"><use href="#i-play"/></svg> 播放';
   $('dlgPlay').onclick=()=>{d.classList.remove('on');play('/vod/'+v.pid+'/'+v.cid+'.m3u8',v.name,key,'vod');};
   // 2026-11-23 用户定：详情卡不给片源贴「不能播」的预标注（实测全是能放的新片，标错了）。
   // 真放不了由播放器自己报错，外壳不再提前给片子贴标签。
   $('dlgFav').onclick=()=>{
     if(!key) return;
     if(favVod[key]) delete favVod[key]; else favVod[key]=v.name||'';
-    save();$('dlgFav').textContent=(favVod[key])?'★ 已收藏':'☆ 收藏';renderVod();drawCats();
+    save();$('dlgFav').innerHTML=(favVod[key])?'<svg class="ico"><use href="#i-star-on"/></svg> 已收藏':'<svg class="ico"><use href="#i-star"/></svg> 收藏';renderVod();drawCats();
   };
+  // 苹果手感：详情卡从被点的那张海报位置长出来（transform-origin 跟着点击点）
+  const bx=d.querySelector('.box');
+  if(bx){
+    const pt=window.__pt||{x:innerWidth/2,y:innerHeight/2};
+    const r=bx.getBoundingClientRect();
+    bx.style.transformOrigin=Math.round(pt.x-r.left)+'px '+Math.round(pt.y-r.top)+'px';
+  }
   d.classList.add('on');
 }
 $('dlgX').onclick=()=>$('dlg').classList.remove('on');
@@ -869,5 +922,55 @@ setInterval(async()=>{
     else if(!bootId&&s.boot){bootId=s.boot;}
   }catch(e){}
 },20000);
+</script>
+<script>
+/* 键盘可达（12.8 §5）：动态生成的 div 补 tabindex/role，Enter、空格等同点击 */
+(function(){
+  var SEL='.tab,.cat,.card,.agent,.x';
+  function prep(el){ if(!el.hasAttribute('tabindex'))el.setAttribute('tabindex','0'); if(!el.getAttribute('role'))el.setAttribute('role','button'); }
+  function arm(root){
+    if(!root||root.nodeType!==1)return;
+    if(root.matches&&root.matches(SEL))prep(root);
+    if(root.querySelectorAll)root.querySelectorAll(SEL).forEach(prep);
+  }
+  /* 记录最后一次按下的位置，弹窗从那里长出来（苹果的模态展开方式） */
+  document.addEventListener('pointerdown',function(e){window.__pt={x:e.clientX,y:e.clientY};},{capture:true,passive:true});
+  arm(document.body);
+  new MutationObserver(function(ms){
+    ms.forEach(function(m){ m.addedNodes.forEach(function(n){ if(n.nodeType===1)arm(n); }); });
+    if(LB && ms.some(function(m){ return m.target===LB || (LB.contains && LB.contains(m.target)); })){
+      LB.classList.remove('fadein'); void LB.offsetWidth; LB.classList.add('fadein');
+    }
+  }).observe(document.body,{childList:true,subtree:true});
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='Enter'&&e.key!==' ')return;
+    var t=e.target;
+    if(!t||!t.matches||!t.matches(SEL))return;
+    e.preventDefault();t.click();
+  });
+  /* 列表内导航（12.8 §5）：整体一个焦点位，方向键移动、回车播放，避免 Tab 走过上百行 */
+  var LB=document.getElementById('list');
+  if(LB){
+    LB.setAttribute('tabindex','0');
+    var ki=-1;
+    function rows(){return Array.prototype.slice.call(LB.querySelectorAll('.row,.card'));}
+    function paint(){
+      rows().forEach(function(r,i){r.classList.toggle('kbd',i===ki);});
+      var c=rows()[ki];if(c&&c.scrollIntoView)c.scrollIntoView({block:'nearest'});
+    }
+    LB.addEventListener('keydown',function(e){
+      var rs=rows();if(!rs.length)return;
+      if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+        e.preventDefault();
+        var d=e.key==='ArrowDown'?1:-1;
+        ki=ki<0?(d>0?0:rs.length-1):Math.min(rs.length-1,Math.max(0,ki+d));
+        paint();
+      }else if(e.key==='Enter'){
+        var c=rs[ki];if(c){e.preventDefault();c.click();}
+      }
+    });
+    LB.addEventListener('click',function(){ki=-1;rows().forEach(function(r){r.classList.remove('kbd');});},true);
+  }
+})();
 </script></body></html>
 

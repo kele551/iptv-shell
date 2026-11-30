@@ -144,6 +144,28 @@ TTL_EPG = int(CFG['ttl']['epg'])
 CACHE_DIR = os.path.expandvars(CFG['cache_dir'])
 LOG_PATH = os.path.join(CACHE_DIR, '外壳.log')
 
+# ── 结构化运行日志（智能体可直接调取，2026-11-29）──────────────────────
+# 落四个文件在数据目录：运行日志.jsonl / 运行日志.txt / 错误摘要.json(去重 30 条) / 崩溃日志.txt
+# 另有只读 GET /api/diag（错误摘要 + 最近 40 行 + pid/端口）。模块坏了只少日志，不影响放片（fail-open）。
+try:
+    from 运行日志 import install as _rlog_install
+    from 运行日志 import log as _rlog_log
+    from 运行日志 import error as _rlog_error
+    from 运行日志 import summary_path as _rlog_summary
+
+    _rlog_install('IPTV外壳', CACHE_DIR)
+except Exception:                                  # noqa: BLE001
+    def _rlog_log(event, level='INFO', **fields):   # noqa: ARG001
+        return None
+
+    def _rlog_error(event, exc=None, **fields):     # noqa: ARG001
+        return None
+
+    def _rlog_summary(data_dir):                    # noqa: ARG001
+        return ''
+
+_ERR_WORDS = ('失败', '错误', '异常', '超时', '打不开', '连不上', 'ERR', 'error')
+
 # 签址凭证失效时给用户复制给智能体的通用操作稿（线路适配器可用 token_help() 覆盖成自己那套）
 TOKEN_HELP_DEFAULT = """这条线路的签址凭证（token）失效了，接口返回了非 0。请按下面做，把凭证换新：
 
@@ -169,6 +191,12 @@ def log(msg):
         with open(LOG_PATH, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
+        pass
+    # 同一行再落结构化一份，智能体读 JSONL + 摘要就够，不用翻文本
+    try:
+        _lv = 'WARN' if any(k in str(msg) for k in _ERR_WORDS) else 'INFO'
+        _rlog_log('日志', _lv, 内容=str(msg))
+    except Exception:                              # noqa: BLE001
         pass
 
 
@@ -534,7 +562,11 @@ def _mpv_pipe_cmd(obj):
 
 
 _mpv_lock = threading.Lock()
-_mpv = {'url': '', 'pid': 0, 'exe': ''}
+_mpv = {'url': '', 'pid': 0, 'exe': '', 'lowcost': False}
+
+# 播放器有没有回来拉过某条流（路径 -> 最后时间/状态码）。用来判断「真放出来了没有」。
+_FETCH = {}
+_FETCH_STREAM = ('/live/', '/vod/', '/play/', '/tr/')
 
 
 def _ours_alive():
@@ -561,6 +593,33 @@ def _kill_ours():
             pass
     _mpv['pid'] = 0
     _mpv['url'] = ''
+    _mpv['lowcost'] = False
+
+
+# ---------------------------------------------------------------- 4K 降负（2026-11-30）
+# 4K 台（HEVC 10bit / HLG / 50fps）在核显机上，卡的根因是解码+渲染后处理，不是取片
+# （实测 29MB 分片并行代理 1 秒取完，远低于 6 秒窗口）。社区（mpv PlayKit FAQ）通行解法：
+# 关高负载渲染项。这里只在启动 mpv 时按命令行参数注入，不改用户播放器配置文件——
+# 通用版要给别的用户的播放器用，绝不能动任何一台机器上的 mpv.conf。
+# 只在 mpv 系（含 Yaoplayer 套壳）生效，VLC / PotPlayer 完全不受影响。
+_LOWCOST_ARGS = [
+    '--hwdec=d3d11va',        # 纯硬解，不走 *-copy（社区：copy 吃显存带宽）
+    '--video-sync=audio',     # 不加剧同步负担
+    '--deband=no',            # 关去色带
+    '--vf=',                  # 关滤镜
+    '--glsl-shaders=',        # 关着色器
+    '--scale=bilinear',       # 高质量缩放改最轻
+    '--cscale=bilinear',
+    '--dscale=bilinear',
+    '--hdr-compute-peak=no',  # 关 HLG/HDR 逐帧峰值检测（最吃 GPU 的一项）
+    '--tone-mapping=linear',  # 最简单的色调映射
+]
+
+
+def _is_4k_title(title):
+    """台名 / 片名含 4K / 超高清 / UHD 即判为 4K（大小写不敏感）。"""
+    s = (title or '').upper()
+    return any(k in s for k in ('4K', '超高清', 'UHD'))
 
 
 def _spawn(exe, args):
@@ -608,18 +667,47 @@ def _kill_stray():
         pass
 
 
+_PLAY_ERR_MIN = 400
+
+
+def _watch_play(pid, title, u_rel, t0, wait=9.0):
+    """起播后盯一眼：播放器到底有没有去拉我们这条流、我们回了几百。
+    没拉 = 没画面；拉回来 4xx/5xx = 源本身放不了；进程秒退也记一笔。
+    只记账（进 /api/diag 的 errors），不改界面、不拦播放。"""
+    def run():
+        time.sleep(wait)
+        reason = ''
+        rec = _FETCH.get(u_rel) or {}
+        code = int(rec.get('code') or 0)
+        if not rec or float(rec.get('ts') or 0) < t0:
+            reason = '播放器 %d 秒内没来拉流（没出画面）' % int(wait)
+        elif code >= _PLAY_ERR_MIN:
+            reason = '拉了流，但源返回 %d' % code
+        elif pid and _mpv.get('pid') == pid and not _ours_alive():
+            reason = '播放器 %d 秒内自己退出' % int(wait)
+        if reason:
+            _rlog_error('播放失败', 片名=title or '', 地址=u_rel, 返回码=code or '-', 原因=reason)
+    threading.Thread(target=run, daemon=True).start()
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
         return False, ('没找到本机播放器：装一个 mpv 或 VLC（推荐 VLC，官网直装），'
                        '或把任意播放器 exe 的完整路径填进 config.json 的 mpv 列表')
     kind = _player_kind(exe)
+    # 4K 降负只对 mpv 系（含 Yaoplayer 套壳）生效：VLC / PotPlayer 不认这些参数，绝不带。
+    lowcost = bool(kind == 'mpv' and _is_4k_title(title))
     with _mpv_lock:
         try:
             # 不管哪种播放器，都只留一个窗口：能复用的复用，不能复用的先关自己那个
             src = _title_playlist(url, title) if title else url
             if kind == 'mpv':
-                if _ours_alive() and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
+                # 命令行参数只在启动时生效：普通台↔4K 台之间切换时降负状态不同，
+                # 关旧窗口重开让新参数生效（关了再开，全程仍只一个窗口）；
+                # 同类台之间状态一致就 loadfile 复用，不闪烁。
+                same_state = bool(_mpv.get('lowcost')) == lowcost
+                if _ours_alive() and same_state and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
                     if title:
                         _mpv_pipe_cmd({'command': ['set_property', 'title', title]})
                     _mpv['url'] = url
@@ -629,10 +717,14 @@ def mpv_play(url, title=''):
                         '--input-ipc-server=' + CFG['mpv_pipe'], '--no-terminal']
                 if title:
                     args.append('--title=' + title)
+                if lowcost:
+                    # 4K：社区推荐的降负组合，只走命令行，不改用户播放器配置文件
+                    args.extend(_LOWCOST_ARGS)
                 if os.environ.get('IPTV_MUTE') == '1':
                     # 快检 / 演练专用：窗口照起（能证明画面出来），但一点声音都不出
                     args.append('--mute=yes')
                 p = _spawn(exe, [exe] + args)
+                _mpv['lowcost'] = lowcost
                 time.sleep(1.3)
                 if p.poll() is not None:
                     # 这版播放器不吃那套参数：退回「只喂清单」，照样一个窗口
@@ -646,6 +738,86 @@ def mpv_play(url, title=''):
             return True, ''
         except Exception as e:
             return False, str(e)
+
+
+# --------------------------------------------------------- 诊断自述（先说我干什么，再报哪一环）
+# 2026-11-29 用户定：诊断要以「这程序主要是干什么的」为切入点，别一上来堆报错。
+# 智能体调 /api/diag 先看到 what + 分环节 checks，就知道是线路坏了、节目单没了、
+# 播放器没装，还是片子真放不出来；errors 只是其中一块。
+DIAG_WHAT = ('IPTV外壳：把家里的电视频道搬到电脑上看 —— 频道整理成直播台表 + 三色节目单，'
+             '点播做成海报墙，点一下把地址交给本机已装的播放器（mpv / VLC / PotPlayer）。'
+             '它本身不带频道、也不自带播放器。')
+
+
+def _play_fail_stats():
+    """从错误摘要里挑出「播放失败」，算条数与最近几条（诊断第一眼要看的就是这个）"""
+    items, hit = [], []
+    try:
+        p = _rlog_summary(CACHE_DIR)
+        if p and os.path.isfile(p):
+            with open(p, encoding='utf-8') as f:
+                items = json.load(f) or []
+    except Exception:
+        items = []
+    if isinstance(items, dict):
+        items = items.get('errors') or items.get('items') or []
+    for it in items if isinstance(items, list) else []:
+        if '播放失败' in (it.get('event') or ''):
+            hit.append({'msg': (it.get('msg') or '')[:160], 'count': int(it.get('count') or 1),
+                        'last': it.get('last') or ''})
+    total = sum(h['count'] for h in hit) if hit else 0
+    return total, hit[:5]
+
+
+def build_diag():
+    checks = []
+
+    def chk(ok, name, detail=''):
+        checks.append({'ok': bool(ok), 'name': name, 'detail': str(detail)[:200]})
+
+    # ① 线路 + 频道表（没台表 = 外壳是空壳）
+    chs = _cache['ch'] or []
+    named = [c for c in chs if c.get('name') and not re.fullmatch(r'\d{12,}', c['name'])]
+    chk(bool(chs), '频道表', '%d 台，名字正常 %d 台' % (len(chs), len(named)))
+    if not chs:
+        chk(False, '取频道', _cache.get('err') or '还没取到（看 tail 的「取频道失败」）')
+    # ② 节目单
+    if PROV.caps.get('epg'):
+        chk(bool(_cache['epg']), '节目单', '%d 台有节目单' % len(_cache['epg'] or {}))
+    # ③ 点播
+    chk(True, '点播', '有（海报墙 / 详情 / 集数）' if PROV.caps.get('vod') else '这条线路没有点播')
+    # ④ 签址凭证（IPTV 独有的一环，坏了所有台都打不开）
+    te = ''
+    try:
+        te = PROV.token_error() or ''
+    except Exception:
+        te = ''
+    chk(not te, '签址凭证', te[:120] or '正常')
+    # ⑤ 播放器
+    exe = player_path()
+    chk(bool(exe), '本机播放器',
+        ('%s（%s）' % (os.path.basename(exe), _player_kind(exe))) if exe else '没找到 mpv / VLC / PotPlayer')
+    chk(True, '播放窗口', ('开着，正在放 %s' % _mpv.get('url')) if _ours_alive() else '当前没开')
+    # ⑥ 播放失败（真放不出来的记账）
+    total, recent = _play_fail_stats()
+    chk(True, '播放失败记录', ('%d 次，最近：%s' % (total, recent[0]['msg'][:100])) if recent
+        else '暂时没有（真放不出来才会记）')
+    # ⑦ 缓存新鲜度（台表/节目单多久没换新）
+    chk(True, '缓存', '台表 %d 秒前 / 节目单 %d 秒前' % (int(time.time() - _cache['ch_at']),
+                                                     int(time.time() - _cache['epg_at'])))
+    bad = [c for c in checks if not c['ok']]
+    return {
+        'app': 'IPTV外壳',
+        'what': DIAG_WHAT,
+        'line': PROV.name,
+        'port': PORT,
+        'pid': os.getpid(),
+        'caps': PROV.caps,
+        'checks': checks,
+        'verdict': ('能用' if not bad else '有问题：' + '、'.join(c['name'] for c in bad)),
+        'play_fail_total': total,
+        'play_fail_recent': recent,
+    }
 
 
 # --------------------------------------------------------- 播放可用性检查（DRM / 非标编码）
@@ -755,6 +927,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, body, ctype='text/plain; charset=utf-8', extra=None):
+        k = self.path.partition('?')[0]
+        if k in _FETCH:
+            _FETCH[k]['code'] = code
         data = body.encode('utf-8') if isinstance(body, str) else body
         self.send_response(code)
         self.send_header('Content-Type', ctype)
@@ -779,6 +954,8 @@ class Handler(BaseHTTPRequestHandler):
         host = host_of(self.headers.get('Host'))
         path, _, qs = self.path.partition('?')
         q = urllib.parse.parse_qs(qs)
+        if path.startswith(_FETCH_STREAM):
+            _FETCH[path] = {'ts': time.time(), 'code': 0}
         try:
             if path in ('/', '/ui', '/index.html'):
                 self._send(200, render_index(host), 'text/html; charset=utf-8')
@@ -806,6 +983,31 @@ class Handler(BaseHTTPRequestHandler):
                     'boot': int(START_TS),
                     'boot_str': time.strftime('%m-%d %H:%M', time.localtime(START_TS)),
                 }, indent=2)
+                return
+
+            if path == '/api/diag':
+                # 只读现场包：错误摘要 + 最近 40 行 + pid/端口/线路
+                errors, tail = [], []
+                try:
+                    sp = _rlog_summary(CACHE_DIR)
+                    if sp and os.path.isfile(sp):
+                        with open(sp, encoding='utf-8') as f:
+                            sm = json.load(f) or {}
+                        # 摘要文件本来就是「一个列表」；也兼容写成 {"errors": [...]} 的老格式
+                        errors = (sm.get('errors') or sm.get('items') or []) if isinstance(sm, dict) else sm
+                except Exception:                  # noqa: BLE001
+                    errors = []
+                try:
+                    with open(os.path.join(CACHE_DIR, '运行日志.txt'),
+                              encoding='utf-8', errors='replace') as f:
+                        tail = [ln.rstrip('\n') for ln in f.readlines()[-40:]]
+                except Exception:                  # noqa: BLE001
+                    tail = []
+                d = build_diag()                    # 先说「我干什么 + 各环节好不好」，再给原始报错
+                d['provider'] = PROV.name
+                d['errors'] = errors
+                d['tail'] = tail
+                self._json(d, indent=2)
                 return
 
             if path == '/refresh':
@@ -988,9 +1190,17 @@ class Handler(BaseHTTPRequestHandler):
                     chk = vod_check(*tgt)
                     if not chk.get('ok'):
                         log('播放前检查提示（不拦）：%s %s' % (t or u, chk.get('msg')))
+                        # 只进诊断（WARN），不进界面、不拦播放
+                        _rlog_log('播放前检查', 级别='WARN', 片名=t or '',
+                                  地址=u, 原因=str(chk.get('msg') or '')[:160])
+                t0 = time.time()
                 ok, err = mpv_play('http://127.0.0.1:%d%s' % (PORT, u), t)
                 if ok:
                     log('交给 MPV：%s %s' % (t or u, u))
+                    _watch_play(_mpv.get('pid'), t, u, t0)
+                else:
+                    # 真放不出来才记账（不预判、不改 UI）：诊断接口 /api/diag 的 errors 里能看到
+                    _rlog_error('播放失败', 片名=t or '', 地址=u, 原因=err or '播放器没起来')
                 self._json({'ok': ok, 'err': err})
                 return
 

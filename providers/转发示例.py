@@ -14,6 +14,10 @@
 """
 import importlib.util
 import os
+import threading
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 NAME = '转发示例'
 CAPS = {}          # 不写就按「有没有实现对应函数」自动推断
@@ -176,13 +180,109 @@ def live_variant(code, idx, host):
     raise RuntimeError('外部服务没有 build_variant，播不了分片清单')
 
 
+# --- 分片并行取片（2026-11-29）
+# 背景：运营商按单连接限速（实测同一片单连接 3.2s / 4 连接 0.9s）。
+# 外壳中转一次的目的不是"中转本身更快"，而是能在这里把一片拆成 4 段并发取，
+# 同时统一处理签址时效 —— 直连时播放器单连接拿整片，正好踩在限速线上会卡。
+_SEG_CHUNK = 64 * 1024           # 首段先讨 64KB 拿 Content-Range 总长（实测 512KB/64KB 都 200/206 正常；64KB 最快）
+_SEG_CONC = 5                    # 总并发连接数（含首段；实测 64KB+5 并发 1.06s，7 并发反而 1.44s）
+_SEG_CACHE = {}                  # url -> (ts, body, status, headers)
+_SEG_CACHE_MAX = 24              # 最近 24 片（直播一片 6 秒 ≈ 2.4 分钟窗口）
+_SEG_TTL = 45                    # 缓存 45 秒，超过就不给（直播分片是滚动的，别喂旧片）
+_SEG_LOCK = threading.Lock()
+_SEG_INFLIGHT = {}               # url -> threading.Event，同片并发只取一次
+_SEG_POOL = ThreadPoolExecutor(max_workers=_SEG_CONC, thread_name_prefix='iptv-seg')
+
+
+def _seg_one(url, start, end, ua):
+    """取一个 Range 段，返回 (状态码, 字节, headers)"""
+    h = {'Range': 'bytes=%d-%d' % (start, end), 'Accept-Encoding': 'identity'}
+    if ua:
+        h['User-Agent'] = ua
+    req = urllib.request.Request(url, headers=h)
+    r = urllib.request.urlopen(req, timeout=30)
+    return r.status, r.read(), r.headers
+
+
+def _seg_parallel(url, ua):
+    """先讨 512KB 拿总长，剩余按连接数均分并发取，按序拼回整片。"""
+    st, first, hd = _seg_one(url, 0, _SEG_CHUNK - 1, ua)
+    # 不支持 Range（回 200 整片）或不支持 Content-Range：直接用首段当整片
+    cr = hd.get('Content-Range') or ''
+    if st == 200 or '/' not in cr:
+        return st, first, hd
+    total = int(cr.rsplit('/', 1)[1])
+    if total <= len(first):
+        return 200, first, hd
+    # 剩余区间均分成 (并发数-1) 段；首段已取走 0..len(first)-1
+    rest = total - len(first)
+    n = max(1, _SEG_CONC - 1)
+    step = (rest + n - 1) // n
+    spans = []
+    pos = len(first)
+    while pos < total:
+        end = min(pos + step - 1, total - 1)
+        spans.append((pos, end))
+        pos = end + 1
+    futures = [_SEG_POOL.submit(_seg_one, url, a, b, ua) for a, b in spans]
+    parts = [first]
+    last_hd = hd
+    for f in futures:
+        s, body, h = f.result()
+        if s not in (200, 206):
+            raise RuntimeError('Range 段返回 %d' % s)
+        parts.append(body)
+        last_hd = h
+    return 206, b''.join(parts), last_hd
+
+
 def seg(u):
+    """取分片：并发 Range + 短时缓存 + 同片去重；失败自动回退单连接整取。"""
     s = _svc()
     up = getattr(s, 'upstream', None)
     dec = getattr(s, 'dec', None)
-    if callable(up):
-        return up(dec(u) if callable(dec) else u, timeout=30)
-    raise RuntimeError('外部服务没有 upstream，播不了分片')
+    if not callable(up):
+        raise RuntimeError('外部服务没有 upstream，播不了分片')
+    url = dec(u) if callable(dec) else u
+    ua = getattr(s, 'UA', '')
+    now = time.time()
+
+    # 命中缓存（只给还新鲜的片，直播分片滚动很快，别把旧片喂给播放器）
+    with _SEG_LOCK:
+        hit = _SEG_CACHE.get(url)
+        if hit and (now - hit[0]) < _SEG_TTL:
+            return hit[2], hit[1], hit[3]   # 缓存存的是 (ts, body, st, hd)，对外顺序是 (st, body, hd)
+        ev = _SEG_INFLIGHT.get(url)
+        if ev is None:
+            ev = threading.Event()
+            _SEG_INFLIGHT[url] = ev
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        ev.wait(timeout=30)
+        with _SEG_LOCK:
+            hit = _SEG_CACHE.get(url)
+        if hit and (time.time() - hit[0]) < _SEG_TTL:
+            return hit[2], hit[1], hit[3]
+        # 领头那片失败没进缓存：退化为各自单连接取，别让播放器干等
+        return up(url, timeout=30)
+
+    try:
+        try:
+            st, body, hd = _seg_parallel(url, ua)
+        except Exception:
+            st, body, hd = up(url, timeout=30)  # 回退：单连接整取（老行为）
+        with _SEG_LOCK:
+            _SEG_CACHE[url] = (time.time(), body, st, hd)
+            if len(_SEG_CACHE) > _SEG_CACHE_MAX:
+                for k in sorted(_SEG_CACHE, key=lambda k: _SEG_CACHE[k][0])[:len(_SEG_CACHE) - _SEG_CACHE_MAX]:
+                    _SEG_CACHE.pop(k, None)
+        return st, body, hd
+    finally:
+        with _SEG_LOCK:
+            _SEG_INFLIGHT.pop(url, None)
+            ev.set()
 
 
 def vod_items(cat=None, kw=None, offset=0, limit=0, type=None, yb=None, fk=False,

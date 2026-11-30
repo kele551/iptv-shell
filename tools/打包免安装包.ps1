@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 $root = "F:\Harness\projects\IPTV外壳模板"
 # 打包一律用 toolchain\python\versions\3.15.2（只有它装了 PyInstaller，规则 §0 第 33 条）
 $py   = "F:\Harness\toolchain\python\versions\3.15.2\python.exe"
@@ -13,6 +13,7 @@ $args = @(
   "--add-data","$root\tools;tools",
   "--add-data","$root\data;data",
   "--add-data","$root\server.py;.",
+  "--add-data","$root\运行日志.py;.",
   "--add-data","$root\README.md;.",
   "--add-data","$root\智能体接入指南.md;.",
   "$root\launch.py"

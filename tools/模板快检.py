@@ -126,7 +126,9 @@ def free_port(start=8906):
     for p in range(start, start + 40):
         s = socket.socket()
         try:
-            s.bind(('127.0.0.1', p))
+            # 必须按服务端真实绑定方式（0.0.0.0）探测：Windows 上 0.0.0.0 已被别的程序占用时，
+            # 绑 127.0.0.1 仍会成功，会选到一个被占的端口，随后所有请求打到那个程序上全项误判
+            s.bind(('0.0.0.0', p))
             return p
         except OSError:
             continue
@@ -170,6 +172,22 @@ def _player_pids(tag):
         return [int(x) for x in txt.split() if x.strip().isdigit()]
     except Exception:
         return []
+
+
+def _player_cmdlines(tag):
+    """列出本次快检标记播放器的命令行 —— 用来验证 4K 降负参数真的下发到播放器。"""
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -match"
+          " 'mpv|Yaoplayer' -and $_.CommandLine -like '*%s*' }"
+          " | Select-Object -ExpandProperty CommandLine") % tag
+    exe = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                       'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    try:
+        out = subprocess.run([exe, '-NoProfile', '-Command', ps],
+                             capture_output=True, timeout=25,
+                             creationflags=0x08000000)
+        return (out.stdout or b'').decode('utf-8', 'ignore')
+    except Exception:
+        return ''
 
 
 def _kill_pids(pids):
@@ -435,7 +453,9 @@ def main():
                     seg_url = inner[0]
                     st3, sbody, _ = get(seg_url, timeout=30)
                     hops += 1
-                if st3 == 200 and len(sbody) > 2000:
+                # 2026-11-29：分片并行取片后正常返回 206（Range 响应），不再是单一 200；
+                # 200（整片）/206（并发拼片）都算拉到，字节数门槛不变，检查强度不降。
+                if st3 in (200, 206) and len(sbody) > 2000:
                     say(True, '分片能拉到', 'HTTP %d / %d 字节 / %d 层' % (st3, len(sbody), hops))
                 else:
                     say(False, '分片能拉到', 'HTTP %d / %d 字节' % (st3, len(sbody)))
@@ -469,7 +489,7 @@ def main():
         # --- 点播放：接口回 ok 不算数，播放器进程必须真的起来
         # （历史坑：Yaoplayer 被当成 mpv 塞了 --input-ipc-server，静默退出，
         #   接口照样回 ok，用户看到的是「点了没反应」）
-        first = second = None
+        first = second = k4 = None
         for g in groups:
             items = g.get('items') or []
             for it in items:
@@ -477,8 +497,10 @@ def main():
                     first = it
                 elif not second:
                     second = it
-                    break
-            if second:
+                nm = (it.get('name') or '').upper()
+                if not k4 and any(x in nm for x in ('4K', '超高清', 'UHD')):
+                    k4 = it
+            if second and k4:
                 break
         if prov != 'mock' and first and _any_player():
             before = set(_player_pids(tag))
@@ -516,6 +538,25 @@ def main():
                         say(False, '换台跳出两个播放器',
                             '连点两个台后变成 %d 个窗口：%s'
                             % (len(w2), '、'.join(w2)))
+                # 4K 降负闸门：4K 台必须把降负参数下发到播放器命令行，
+                # 且只对 mpv 系生效（不动用户播放器配置文件，通用版适配别人的机器）。
+                if k4:
+                    k4name = k4.get('name') or ''
+                    before4 = set(_player_pids(tag))
+                    get(base + '/play?u=/ch/%s.m3u8&t=%s'
+                        % (k4['code'], urllib.parse.quote(k4name)))
+                    time.sleep(3)
+                    cmds = _player_cmdlines(tag)
+                    has_low = ('hwdec=d3d11va' in cmds
+                               and 'hdr-compute-peak=no' in cmds
+                               and 'video-sync=audio' in cmds)
+                    if has_low:
+                        say(True, '4K台下发降负参数',
+                            '%s：纯硬解+关HDR峰值检测+轻同步已下发' % k4name[:16])
+                    else:
+                        say(False, '4K台没下发降负参数',
+                            '%s：命令行里没找到降负参数，4K 可能仍卡' % k4name[:16])
+                    _kill_pids([x for x in _player_pids(tag) if x not in before4])
                 _kill_pids(new)
             else:
                 say(False, '点播放没起播放器',

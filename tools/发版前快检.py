@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -210,8 +211,80 @@ def check_token_warn():
             proc.kill()
 
 
-# ---------- ⑤ 真实线路的台名必须是名字，不许拿 34 位编码顶 ----------
-# 2026-11-24 教训：接口全 200、条数 143 全绿，界面却整列 34 位编码 + 暂无节目单。
+def _kill_player_of(port):
+    ps = ("Get-CimInstance Win32_Process | Where-Object { ($_.Name -like 'mpv*' -or "
+          "$_.Name -like 'Yaoplayer*' -or $_.Name -like 'vlc*' -or "
+          "$_.Name -like 'PotPlayer*') -and $_.CommandLine -like '*:%d*' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" % port)
+    try:
+        subprocess.run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "-NoProfile", "-Command", ps], capture_output=True, timeout=20)
+    except Exception:
+        pass
+
+
+def check_diag_play():
+    """真放不出来的时候，/api/diag 必须记得下来（用户问「播放不了的视频诊断能记录吗」）。
+    只记账、不改界面：喂一个根本不存在的片，9 秒后看 errors 里有没有「播放失败」。"""
+    port = free_port()
+    tmp = os.environ.get("TEMP") or "/tmp"
+    cache = os.path.join(tmp, "iptv_diag_%d" % port)
+    cfgp = os.path.join(tmp, "iptv_diag_cfg_%d.json" % port)
+    try:
+        c = dict(cfg())
+        c.update({"port": port, "provider": "mock", "cache_dir": cache,
+                  "mpv_pipe": "\\\\.\\pipe\\iptv-diag-%d" % port})
+        with open(cfgp, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
+    except Exception as e:
+        add(False, "播放失败记进诊断", "写临时配置失败：%r" % e)
+        return
+    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1")
+    proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port),
+                             "--provider", "mock"], cwd=PROJ, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = "http://127.0.0.1:%d" % port
+    try:
+        up = False
+        for _ in range(40):
+            try:
+                urllib.request.urlopen(base + "/status", timeout=2).read()
+                up = True
+                break
+            except Exception:
+                time.sleep(0.3)
+        if not up:
+            add(False, "播放失败记进诊断", "mock 服务没起来")
+            return
+        u = "/快检-根本没有这片子.m3u8"
+        urllib.request.urlopen(base + "/play?u=" + urllib.parse.quote(u) + "&t="
+                               + urllib.parse.quote("快检假片"), timeout=25).read()
+        time.sleep(11)                       # 等看门狗（9 秒）跑完
+        d = json.loads(urllib.request.urlopen(base + "/api/diag", timeout=20)
+                       .read().decode("utf-8"))
+        errs = d.get("errors") or []
+        hit = [e for e in errs if "播放失败" in (e.get("event") or "")
+               or "播放失败" in (e.get("msg") or "")]
+        add(bool(hit), "播放失败记进诊断",
+            (hit[0].get("msg") or "")[:120] if hit else "errors 共 %d 条，没有播放失败" % len(errs))
+        # 诊断第一屏必须说清「这程序是干什么的 + 各环节好不好」，不是一上来堆报错
+        ck = d.get("checks") or []
+        parts = ["%s%s" % ("√" if x.get("ok") else "×", x.get("name")) for x in ck[:8]]
+        add(bool(d.get("what")) and len(ck) >= 5 and "verdict" in d, "诊断说清自己是干什么的",
+            "自述 %d 字 / %d 环：%s / 结论：%s" % (len(d.get("what") or ""), len(ck),
+                                              "、".join(parts), d.get("verdict"))[:190])
+    except Exception as e:
+        add(False, "播放失败记进诊断", repr(e)[:160])
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+        _kill_player_of(port)
+
+
+# ---------- ⑤ 真实线路的台名必须是名字，不许拿 34 位编码顶 ----------# 2026-11-24 教训：接口全 200、条数 143 全绿，界面却整列 34 位编码 + 暂无节目单。
 # 之前只拿 mock 的干净数据做断言，真实线路的坏数据根本没进闸门 → 用户先看见。
 def check_live_names():
     lc, lp = line_cfg()
@@ -389,6 +462,7 @@ def main():
     check_features()
     check_live_names()
     check_token_warn()
+    check_diag_play()
     if not a.no_ui:
         check_ui()
     check_upgrade()
