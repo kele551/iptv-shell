@@ -16,6 +16,9 @@ $args = @(
   "--add-data","$root\运行日志.py;.",
   "--add-data","$root\README.md;.",
   "--add-data","$root\智能体接入指南.md;.",
+  # provider 的 /seg 并行取片用了 concurrent.futures，PyInstaller 静态扫不到，必须显式声明
+  "--hidden-import","concurrent.futures",
+  "--hidden-import","concurrent",
   "$root\launch.py"
 )
 & $py @args | Out-Null
@@ -38,6 +41,11 @@ $srv = Get-Content "$pkg\_internal\server.py" -Raw -Encoding utf8
 $chk = Get-Content "$pkg\_internal\tools\模板快检.py" -Raw -Encoding utf8
 if ($srv -notmatch "n.startswith\('yaoplayer'\)") { throw "包内 server.py 不是新版本" }
 if ($srv -notmatch "def vod_check") { throw "包内 server.py 缺播放前检查（DRM/编码），不是新版本" }
+# 2026-11-30 诊断维修口：通用版必须带播放器无关的源健康诊断（不挑播放器）
+if ($srv -notmatch "def diagnose_source" -or $srv -notmatch "/api/diagnose" -or $srv -notmatch "/api/health") {
+  throw "包内 server.py 缺诊断维修口（diagnose_source /api/diagnose /api/health），不是新版本"
+}
+if ($chk -notmatch "诊断维修口") { throw "包内 模板快检.py 缺诊断维修口检查项，不是新版本" }
 if ($chk -notmatch "点播放真起播放器") { throw "包内 模板快检.py 不是新版本" }
 # 2026-11-23 用户定：不许没验证就标注“这片源放不了”，包内界面与后段都必须没有拦截
 $webTxt = Get-Content "$pkg\_internal\web\index.html" -Raw -Encoding utf8
@@ -45,6 +53,10 @@ if ($webTxt -match "这片源放不了") { throw "包内界面仍带「这片源
 if ($srv -notmatch "不预判") { throw "包内 server.py 仍在播放前拦截（未按 2026-11-23 口径放开）" }
 $fwd = Get-Content "$pkg\_internal\providers\转发示例.py" -Raw -Encoding utf8
 if ($fwd -notmatch "copyrightDRM" -or $fwd -notmatch "def vod_check") { throw "包内 转发示例.py 缺 DRM/编码识别" }
+# 2026-11-30 坑：provider 的 /seg 并行取片 import concurrent.futures，PyInstaller 静态扫不到；
+# 漏了 --hidden-import 时 exe 能打包但启动即 ModuleNotFoundError。
+# concurrent.futures 被编进 exe 内嵌 PYZ（不是独立目录），由权威打包脚本 build_iptv.py
+# 用 PyInstaller archive reader 检查 PYZ.toc 验证；此处不重复做目录检查（会误报）。
 # 界面闸门（2026-11-21）：包内 web/index.html 必须与仓库正本逐字节一致，
 # 防止「代码改了、包里还是旧样式」——界面改动曾因部署副本不同步而看不出效果。
 $webSrc = (Get-FileHash "$root\web\index.html" -Algorithm SHA256).Hash

@@ -429,6 +429,38 @@ def main():
         st, body, _ = get(base + '/favicon.ico')
         say(st == 200, '站内小图标', '%d 字节' % len(body))
 
+        # --- 诊断接口（2026-11-30）：所有能播的视频都要能诊断。
+        # 这里只验「接口存在 + 字段齐全」，不在这里跑全量巡检（会拖慢快检、冲击源站）；
+        # 真实全量巡检由服务后台线程跑，数据读 /api/health。
+        st, body, _ = get(base + '/api/diag')
+        dj = safe_json(body)
+        kn = [c['name'] for c in (dj.get('checks') or [])]
+        say(st == 200 and '全量可播性' in kn
+            and any('流畅度' in x for x in kn)
+            and isinstance(dj.get('play_quality'), dict) and isinstance(dj.get('health'), dict),
+            '诊断覆盖所有可播视频',
+            '检查项=%d，含全量可播性+流畅度附加，play_quality/health 字段齐全' % len(kn))
+        st, body, _ = get(base + '/api/health')
+        hh = safe_json(body)
+        say(st == 200 and isinstance(hh.get('live'), dict) and isinstance(hh.get('vod'), dict)
+            and bool(hh.get('说明')),
+            '健康总览接口', 'live/vod/说明 齐全（live.total=%s）' % (hh.get('live') or {}).get('total'))
+        # 统一诊断维修口：不挑播放器，探任意地址的源健康。用真线路的第一个台验证。
+        dg_u = ''
+        for gg in (live.get('groups') or []):
+            if gg.get('items'):
+                dg_u = '/ch/%s.m3u8' % gg['items'][0]['code']
+                break
+        if dg_u:
+            st, body, _ = get(base + '/api/diagnose?u=' + urllib.parse.quote(dg_u), timeout=25)
+            dg = safe_json(body)
+            say(st == 200 and isinstance(dg.get('ok'), bool) and bool(dg.get('结论'))
+                and isinstance(dg.get('源信息'), dict),
+                '诊断维修口(不挑播放器)',
+                '%s → %s' % (dg_u[:24], dg.get('结论') or 'HTTP %d' % st))
+        else:
+            print('  [skip] 演示线路没有真实地址，跳过诊断维修口实测')
+
         # --- 真播放：清单 → 分片 → 本机播放器解码，这一项是「打开就能看」的硬证据
         # 演示线路（mock）没有真实流，跳过这一段，免得白等
         groups = live.get('groups') or []

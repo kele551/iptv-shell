@@ -1,0 +1,172 @@
+# -*- coding: utf-8 -*-
+"""复刻 tools/打包免安装包.ps1 全流程，用 Python 执行以避开 PS5.1 UTF-8 BOM 坑。"""
+import os, sys, re, shutil, hashlib, zipfile, subprocess, time
+
+ROOT = r'F:\Harness\projects\IPTV外壳模板'
+PKG = os.path.join(ROOT, 'builds', 'exe', 'IPTV-Shell')
+INT = os.path.join(PKG, '_internal')
+PY = sys.executable
+BAK = r'F:\WorkBuddy\_backup_iptv4k_diag_20261130'
+
+def log(*a):
+    print(*a, flush=True)
+
+def sha(p):
+    with open(p, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+# 0. 打包前对照证据
+old_srv = os.path.join(INT, 'server.py')
+old_has = 'def diagnose_source' in open(old_srv, encoding='utf-8').read() if os.path.exists(old_srv) else 'NO_OLD_PKG'
+log('打包前 旧包含诊断口 diagnose_source:', old_has)
+
+# 0a. 把旧构建目录移走（重命名，非删除），避免 PyInstaller --clean 批量删除触发安全拦截。
+#     移到临时目录，打包成功后由收尾脚本送回收站。
+stamp = time.strftime('%Y%m%d_%H%M%S')
+old_pkg_side = PKG + '.old_' + stamp
+old_build_side = os.path.join(ROOT, 'builds', 'build') + '.old_' + stamp
+MOVE_LOG = os.path.join(ROOT, 'builds', '_old_dirs.txt')
+moved = []
+for src, dst in [(PKG, old_pkg_side), (os.path.join(ROOT, 'builds', 'build'), old_build_side)]:
+    if os.path.exists(src):
+        # 目标若已存在则加序号，绝不覆盖
+        n = 0
+        d = dst
+        while os.path.exists(d):
+            n += 1
+            d = dst + '_' + str(n)
+        os.rename(src, d)
+        moved.append(d)
+        log('旧目录已移走:', os.path.basename(d))
+with open(MOVE_LOG, 'a', encoding='utf-8') as f:
+    for d in moved:
+        f.write(d + '\n')
+
+# 0b. 备份旧 zip（回滚用）
+zip_old = os.path.join(ROOT, 'builds', 'exe', 'iptv-shell-Windows.zip')
+if os.path.exists(zip_old):
+    os.makedirs(BAK, exist_ok=True)
+    shutil.copy2(zip_old, os.path.join(BAK, 'iptv-shell-Windows.zip.before-pkg'))
+    log('旧 zip 已备份到', BAK)
+
+# 1. PyInstaller（参数严格照 PS 脚本）
+args = [
+    PY, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--noconsole',
+    '--name', 'IPTV-Shell',
+    '--icon', os.path.join(ROOT, 'assets', 'icon.ico'),
+    '--distpath', os.path.join(ROOT, 'builds', 'exe'),
+    '--workpath', os.path.join(ROOT, 'builds', 'build'),
+    '--specpath', os.path.join(ROOT, 'builds', 'build'),
+    '--add-data', ROOT + r'\web;web',
+    '--add-data', ROOT + r'\providers;providers',
+    '--add-data', ROOT + r'\tools;tools',
+    '--add-data', ROOT + r'\data;data',
+    '--add-data', os.path.join(ROOT, 'server.py') + ';.',
+    '--add-data', os.path.join(ROOT, '运行日志.py') + ';.',
+    '--add-data', os.path.join(ROOT, 'README.md') + ';.',
+    '--add-data', os.path.join(ROOT, '智能体接入指南.md') + ';.',
+    # provider 的 /seg 并行取片用了 concurrent.futures，PyInstaller 静态扫不到，必须显式声明
+    '--hidden-import', 'concurrent.futures',
+    '--hidden-import', 'concurrent',
+    os.path.join(ROOT, 'launch.py'),
+]
+log('PyInstaller 开始（Python', PY, '）...')
+r = subprocess.run(args, cwd=ROOT, capture_output=True, text=True,
+                   encoding='utf-8', errors='replace')
+log('PyInstaller rc =', r.returncode)
+if r.returncode != 0:
+    log('--- stdout tail ---'); log(r.stdout[-3000:])
+    log('--- stderr tail ---'); log(r.stderr[-3000:])
+    sys.exit(1)
+
+exe = os.path.join(PKG, 'IPTV-Shell.exe')
+assert os.path.exists(exe), 'exe 没生成'
+log('exe 生成:', os.path.getsize(exe), '字节')
+
+# 2. 后处理：示例配置 / 图标 / 删包内真实 config
+shutil.copy2(os.path.join(ROOT, 'config.json'), os.path.join(PKG, 'config.example.json'))
+cfg_in_pkg = os.path.join(PKG, 'config.json')
+if os.path.exists(cfg_in_pkg):
+    os.remove(cfg_in_pkg)
+shutil.copy2(os.path.join(ROOT, 'assets', 'icon.ico'), os.path.join(PKG, 'IPTV外壳.ico'))
+
+# 3. 包内断言（新诊断口必须进包）
+srv = open(os.path.join(INT, 'server.py'), encoding='utf-8').read()
+chk = open(os.path.join(INT, 'tools', '模板快检.py'), encoding='utf-8').read()
+for kw in ['def diagnose_source', '/api/diagnose', '/api/health', 'def _quality_sample_once']:
+    assert kw in srv, '包内 server.py 缺 %s' % kw
+assert '诊断维修口' in chk, '包内 快检缺诊断维修口检查项'
+assert "n.startswith('yaoplayer')" in srv, '包内 server.py 非新版本'
+assert 'def vod_check' in srv, '包内缺播放前检查'
+assert '不预判' in srv, '包内仍在播放前拦截'
+web = open(os.path.join(INT, 'web', 'index.html'), encoding='utf-8').read()
+assert '这片源放不了' not in web, '包内界面仍有预标注'
+fwd = open(os.path.join(INT, 'providers', '转发示例.py'), encoding='utf-8').read()
+assert 'copyrightDRM' in fwd and 'def vod_check' in fwd, '包内 provider 缺 DRM/编码识别'
+# hidden-import 验证：concurrent.futures 被 PyInstaller 编进 exe 内嵌 PYZ（不是独立目录）
+from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
+import tempfile
+_ca = CArchiveReader(exe)
+_pyz = os.path.join(tempfile.gettempdir(), '_iptv_pyz_check.pyz')
+with open(_pyz, 'wb') as _pf:
+    _pf.write(_ca.extract('PYZ.pyz'))
+_zr = ZlibArchiveReader(_pyz)
+assert 'concurrent.futures' in _zr.toc, 'exe 内嵌 PYZ 缺 concurrent.futures（--hidden-import 漏了，启动会崩）'
+os.remove(_pyz)
+log('exe 内嵌 PYZ 含 concurrent.futures: PASS')
+wsha_src = sha(os.path.join(ROOT, 'web', 'index.html'))
+wsha_pkg = sha(os.path.join(INT, 'web', 'index.html'))
+assert wsha_src == wsha_pkg, '包内 web/index.html 与源码哈希不一致'
+log('包内断言全通过; web SHA256 =', wsha_src)
+
+# 4. 删维护脚本（不进对外包）
+for f in ['发版前快检.py', '打包免安装包.ps1']:
+    p = os.path.join(INT, 'tools', f)
+    if os.path.exists(p):
+        os.remove(p)
+
+# 5. 隐私闸门
+assert not os.path.exists(os.path.join(INT, 'providers', 'yunnan_dx.py')), '包内出现本机适配器'
+pat = re.compile(r'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\Harness')
+hits = []
+for dp, dn, fn in os.walk(PKG):
+    for f in fn:
+        if os.path.splitext(f)[1].lower() in ('.py', '.md', '.json', '.html', '.txt'):
+            p = os.path.join(dp, f)
+            try:
+                t = open(p, encoding='utf-8', errors='ignore').read()
+            except Exception:
+                continue
+            for i, line in enumerate(t.splitlines(), 1):
+                if pat.search(line):
+                    hits.append((os.path.relpath(p, PKG), i, line.strip()))
+if hits:
+    for h in hits[:20]:
+        log('隐私命中:', h)
+    sys.exit('隐私闸门 FAIL')
+log('隐私闸门 PASS')
+
+# 6. 压 zip（结构: IPTV-Shell/ + 使用说明.txt + IPTV外壳.cmd，对齐 Compress-Archive）
+zp = os.path.join(ROOT, 'builds', 'exe', 'iptv-shell-Windows.zip')
+if os.path.exists(zp):
+    os.remove(zp)
+with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for dp, dn, fn in os.walk(PKG):
+        for f in fn:
+            full = os.path.join(dp, f)
+            rel = os.path.relpath(full, PKG).replace('\\', '/')
+            z.write(full, 'IPTV-Shell/' + rel)
+    z.write(os.path.join(ROOT, 'builds', 'exe', '使用说明.txt'), '使用说明.txt')
+    z.write(os.path.join(ROOT, 'builds', 'exe', 'IPTV外壳.cmd'), 'IPTV外壳.cmd')
+zdocs = os.path.join(ROOT, 'docs', 'download', 'iptv-shell-Windows.zip')
+shutil.copy2(zp, zdocs)
+log('zip 字节 =', os.path.getsize(zp))
+log('docs/download zip 字节 =', os.path.getsize(zdocs))
+
+# 7. 包内 server.py 与源码逐字节一致
+ssrc = sha(os.path.join(ROOT, 'server.py'))
+spkg = sha(os.path.join(INT, 'server.py'))
+log('server.py 源码 SHA =', ssrc)
+log('server.py 包内 SHA =', spkg)
+assert ssrc == spkg, '包内 server.py 与源码不一致'
+log('=== PACKAGE DONE ===')

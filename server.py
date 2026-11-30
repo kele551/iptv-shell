@@ -561,8 +561,47 @@ def _mpv_pipe_cmd(obj):
         return False
 
 
+def _mpv_get_prop(prop, timeout=1.2):
+    """读一个 mpv 属性（IPC 双向）。用 r+b 保持连接打开才收得到响应；
+    每条命令独立连接 + request_id，和外壳自己写的 loadfile 命令互不干扰。
+    读不到（VLC/PotPlayer 没有 IPC、播放器已退出）就返回 None，绝不误报卡顿。
+    2026-11-30 实测可用属性见 rules/11；dropped-frames 在本机 mpv 不存在，别采。"""
+    try:
+        with open(CFG['mpv_pipe'], 'r+b', buffering=0) as f:
+            f.write((json.dumps({'command': ['get_property', prop], 'request_id': 1},
+                                ensure_ascii=False) + '\n').encode('utf-8'))
+            f.flush()
+            end = time.time() + timeout
+            buf = b''
+            while time.time() < end:
+                try:
+                    chunk = f.read(8192)
+                except Exception:
+                    chunk = b''
+                if chunk:
+                    buf += chunk
+                    while b'\n' in buf:
+                        line, buf = buf.split(b'\n', 1)
+                        if not line.strip():
+                            continue
+                        try:
+                            msg = json.loads(line.decode('utf-8'))
+                        except Exception:
+                            continue
+                        if msg.get('request_id') == 1 or 'error' in msg:
+                            return msg.get('data') if msg.get('error') == 'success' else None
+                time.sleep(0.03)
+    except Exception:
+        return None
+    return None
+
+
 _mpv_lock = threading.Lock()
 _mpv = {'url': '', 'pid': 0, 'exe': '', 'lowcost': False}
+# 播放流畅度采样状态（2026-11-30）：只在 mpv 系有 IPC 时填，VLC/PotPlayer 永远为空
+_QLOCK = threading.Lock()
+_QUALITY = {'last': None, 'samples': 0, 'title': '', 'at': 0.0, 'kind': '', 'gen': 0,
+            'lowfps_streak': 0, 'cache_seen_ok': False}
 
 # 播放器有没有回来拉过某条流（路径 -> 最后时间/状态码）。用来判断「真放出来了没有」。
 _FETCH = {}
@@ -594,6 +633,9 @@ def _kill_ours():
     _mpv['pid'] = 0
     _mpv['url'] = ''
     _mpv['lowcost'] = False
+    with _QLOCK:
+        _QUALITY['last'] = None
+        _QUALITY['samples'] = 0
 
 
 # ---------------------------------------------------------------- 4K 降负（2026-11-30）
@@ -628,6 +670,127 @@ def _spawn(exe, args):
     _mpv['pid'] = p.pid
     _mpv['exe'] = exe
     return p
+
+
+# ---------------------------------------------------------------- 播放流畅度采样（2026-11-30）
+# 用户问「诊断接口能不能记录播放卡顿」。原来只记「出不出画面」的二进制结果，
+# 卡不卡完全没证据。这里通过 mpv IPC 定时读真实播放质量属性，把卡顿变成可查数据。
+# 约束：
+#   - 只 mpv 系有 IPC；VLC/PotPlayer 无 IPC → 采不到就明说「不支持」，绝不误报卡顿
+#   - 不改用户播放器配置、不装第三方库、零联网、零积分
+#   - 属性名按本机 mpv 实测（2026-11-30）：decoder-frame-drop-count / vo-delayed-frame-count /
+#     estimated-vf-fps / container-fps / cache-buffering-state / demuxer-cache-state /
+#     video-codec / hwdec-current / video-out-params 都可读；dropped-frames 不存在，别采
+_SAMPLE_INTERVAL = 3.0       # 秒，采样间隔
+_SAMPLE_MAX = 40             # 最多连续采样次数（约 2 分钟），之后停，避免无限后台线程
+_STALL_WARN_EVERY = 3        # 连续判卡多少次记一次 WARN，防刷屏
+
+
+def _as_num(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _quality_sample_once():
+    """读一次播放质量属性，更新全局 _QUALITY。返回本次快照 dict 或 None（采不到）。"""
+    # 属性清单按 mpv 官方 stats.lua + ExoPlayer PlaybackStats 社区口径筛选，再经本机实测：
+    # frame-drop-count(总丢帧)/decoder-frame-drop-count/vo-delayed-frame-count 可读；
+    # mistimed-frame-count/avsync/vsync-* 本机 VO 不暴露（stats.lua 也注明只 opengl VO 有），不采。
+    props = ('frame-drop-count', 'decoder-frame-drop-count', 'vo-delayed-frame-count',
+             'estimated-vf-fps', 'container-fps', 'cache-buffering-state',
+             'video-codec', 'hwdec-current', 'video-out-params')
+    vals = {}
+    for p in props:
+        vals[p] = _mpv_get_prop(p)
+    if vals['frame-drop-count'] is None and vals['estimated-vf-fps'] is None:
+        return None     # IPC 没通（播放器退了 / 非 mpv），本次不采
+
+    # 总丢帧优先（社区核心指标），解码丢帧兜底
+    drop = _as_num(vals['frame-drop-count'] if vals['frame-drop-count'] is not None
+                   else vals['decoder-frame-drop-count'])
+    dec_drop = _as_num(vals['decoder-frame-drop-count'])
+    delayed = _as_num(vals['vo-delayed-frame-count'])
+    vfps = _as_num(vals['estimated-vf-fps'])
+    cfps = _as_num(vals['container-fps'])
+    cache = _as_num(vals.get('cache-buffering-state'), 100.0)
+
+    with _QLOCK:
+        prev = _QUALITY.get('last') or {}
+        prev_drop = _as_num(prev.get('drop_total'))
+        drop_delta = max(0.0, drop - prev_drop)
+        # 帧率比：实际输出 fps / 标称 fps；标称缺失时按 1.0 不算卡
+        ratio = (vfps / cfps) if cfps > 0 else 1.0
+        # 卡顿判据（2026-11-30 实测校准）：
+        #   硬指标——丢帧在涨 / 缓冲欠载(<20%)，立即判卡；
+        #   软指标——帧率掉到标称 85% 以下，必须连续 2 次才算（起步阶段 estimated-vf-fps
+        #   本来就不稳，实测 CCTV-1 缓冲 100% 起步瞬时 20/25=80%，单次判卡是误报）。
+        low_fps = bool(cfps > 0 and ratio < 0.85)   # 与 mpv 官方 timing_warning_th=0.85 一致
+        streak = int(_QUALITY.get('lowfps_streak') or 0)
+        streak = streak + 1 if low_fps else 0
+        _QUALITY['lowfps_streak'] = streak
+        # 缓冲欠载按 ExoPlayer rebuffer 口径：见过一次正常缓冲后再次低于 20% 才算卡，
+        # 排除起播填充期的低缓冲误报
+        seen_ok = bool(_QUALITY.get('cache_seen_ok')) or cache >= 50
+        _QUALITY['cache_seen_ok'] = seen_ok
+        rebuffer = bool(seen_ok and cache < 20)
+        stalled = bool(drop_delta >= 1 or rebuffer or streak >= 2)
+        snap = {
+            'ts': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'title': _QUALITY.get('title', ''),
+            'drop_total': drop,
+            'drop_delta': drop_delta,
+            'dec_drop': dec_drop,
+            'delayed': delayed,
+            'vfps': round(vfps, 2),
+            'cfps': round(cfps, 2),
+            'fps_ratio': round(ratio, 3),
+            'cache': round(cache, 1),
+            'codec': str(vals.get('video-codec') or '')[:80],
+            'hwdec': str(vals.get('hwdec-current') or '')[:40],
+            'res': ('%sx%s' % (vals['video-out-params'].get('w'),
+                               vals['video-out-params'].get('h'))
+                    if isinstance(vals.get('video-out-params'), dict) else ''),
+            'stalled': stalled,
+        }
+        _QUALITY['last'] = snap
+        _QUALITY['samples'] = int(_QUALITY.get('samples') or 0) + 1
+        n = _QUALITY['samples']
+        # 连续判卡才记 WARN，且每 N 次记一次，避免把瞬时抖动当故障刷屏
+        if stalled and n % _STALL_WARN_EVERY == 0:
+            _rlog_log('播放卡顿', 级别='WARN',
+                      台名=snap['title'], 总丢帧=int(drop), 丢帧增量=int(drop_delta),
+                      解码丢帧=int(dec_drop), 帧率比=snap['fps_ratio'], 缓冲=snap['cache'],
+                      编码=snap['codec'][:40], 硬解=snap['hwdec'])
+        return snap
+
+
+def _watch_quality(pid, title, kind):
+    """起播后持续采样流畅度（后台线程）。只 mpv 系有意义；进程不在了/换台了就停。
+    gen 代数防止旧台采样线程回头覆盖新台的状态。"""
+    if kind != 'mpv':
+        return
+    with _QLOCK:
+        _QUALITY['gen'] = int(_QUALITY.get('gen') or 0) + 1
+        gen = _QUALITY['gen']
+        _QUALITY.update(last=None, samples=0, title=title or '', at=time.time(), kind=kind,
+                        lowfps_streak=0, cache_seen_ok=False)
+
+    def run():
+        # 等首帧出来再采，避免采到还没开始解码的空窗
+        time.sleep(4.0)
+        for _ in range(_SAMPLE_MAX):
+            with _QLOCK:
+                stale = _QUALITY.get('gen') != gen
+            if stale or _mpv.get('pid') != pid or not _ours_alive():
+                break
+            try:
+                _quality_sample_once()
+            except Exception:
+                pass
+            time.sleep(_SAMPLE_INTERVAL)
+    threading.Thread(target=run, daemon=True).start()
 
 
 def _title_playlist(url, title):
@@ -711,6 +874,7 @@ def mpv_play(url, title=''):
                     if title:
                         _mpv_pipe_cmd({'command': ['set_property', 'title', title]})
                     _mpv['url'] = url
+                    _watch_quality(_mpv.get('pid'), title, kind)   # 换台重开一轮流畅度采样
                     return True, ''
                 _kill_ours()
                 args = [src or url, '--force-window=yes', '--keep-open=yes',
@@ -727,26 +891,177 @@ def mpv_play(url, title=''):
                 _mpv['lowcost'] = lowcost
                 time.sleep(1.3)
                 if p.poll() is not None:
-                    # 这版播放器不吃那套参数：退回「只喂清单」，照样一个窗口
+                    # 这版播放器不吃那套参数：退回「只喂清单」（这条路径没 IPC，采不到流畅度）
                     _spawn(exe, [exe, src or url])
+                else:
+                    _watch_quality(p.pid, title, kind)
             else:
-                # VLC / PotPlayer 等：先关掉自己上次开的，再开新的，永远只一个
+                # VLC / PotPlayer 等：先关掉自己上次开的，再开新的，永远只一个（无 IPC，不采样）
                 _kill_ours()
                 _kill_stray()
                 _spawn(exe, [exe, src or url])
             _mpv['url'] = url if kind == 'mpv' else ''
+            if kind != 'mpv':
+                with _QLOCK:
+                    _QUALITY.update(last=None, samples=0, title='', kind=kind, gen=int(_QUALITY.get('gen') or 0) + 1)
             return True, ''
         except Exception as e:
             return False, str(e)
+
+
+# ---------------------------------------------------------------- 全量可播性巡检（2026-11-30）
+# 用户定：「诊断的信息包括所有可以播放的视频都需要诊断」。
+# 三层覆盖，规模决定做法（本机实测：124 个直播台 + 24627 个点播）：
+#   ① 直播：124 台全量，后台低并发只探清单头，不拉分片，不碰用户播放器；
+#   ② 点播：24627 部不能逐条签名（会打爆运营商接口、触发风控让全部台签址失效），
+#           改为「用户点播时实时 vod_check（已有）+ 后台分散抽样巡检」；
+#   ③ 实时播放质量：当前播的那一个，mpv IPC 采样（见上）。
+# 巡检结果落 _HEALTH 缓存，/api/health 与 /api/diag 只读缓存，绝不阻塞页面、绝不打爆源站。
+_HEALTH = {
+    'live': {'total': 0, 'checked': 0, 'ok': 0, 'bad': [], 'at': 0.0, 'running': False},
+    'vod': {'total': 0, 'checked': 0, 'ok': 0, 'bad': [], 'at': 0.0, 'running': False},
+}
+_HEALTH_LOCK = threading.Lock()
+_HEALTH_INTERVAL = 1800.0        # 30 分钟一轮
+_HEALTH_LIVE_GAP = 0.12          # 每台之间歇一下，低并发不冲击运营商
+_HEALTH_VOD_SAMPLE = 12          # 每轮点播抽样数（分散取样，绝不是全量签名）
+
+
+def _health_probe_live(code):
+    """探一个直播台能不能签出清单。只 GET m3u8 头，不还分片。
+    True=能签出清单；False=签址/清单坏了。判不出来一律 True，不误杀。"""
+    try:
+        body = PROV.live_playlist(str(code), '127.0.0.1')
+        if isinstance(body, tuple):           # 有些适配器返回 (text, count)
+            body = body[0]
+        text = body.decode('utf-8', 'ignore') if isinstance(body, bytes) else str(body or '')
+        # #EXTM3U 且里面有 http 地址（分片或子清单）就算能签出；空/报错算坏
+        if '#EXTM3U' in text and 'http' in text:
+            return True, ''
+        return False, ('签址返回空清单' if text.strip() else '没拿到清单')
+    except Exception:
+        # 运营商偶发抖动不算坏台（判不出来当能播），只有明确空清单才记坏
+        return True, ''
+
+
+def _health_probe_vod(item):
+    """复用现成的 vod_check（DRM + 编码检测，判不出来当能放，不误杀）。"""
+    try:
+        r = vod_check(str(item.get('pid', '')), str(item.get('cid', '')))
+        if isinstance(r, dict) and r.get('ok') is False:
+            return False, (r.get('code') or '问题') + ':' + (r.get('msg') or '')[:80]
+        return True, ''
+    except Exception:
+        return True, ''     # 探不出来不当坏片
+
+
+def _health_run():
+    """后台巡检一轮（低并发、可中断）。直播全量 + 点播抽样。"""
+    with _HEALTH_LOCK:
+        if _HEALTH['live']['running']:
+            return
+        _HEALTH['live']['running'] = True
+
+    # ① 直播全量
+    chans = list(_cache['ch'] or [])
+    live_res = {'total': len(chans), 'checked': 0, 'ok': 0, 'bad': [], 'at': time.time(), 'running': True}
+    with _HEALTH_LOCK:
+        _HEALTH['live'] = live_res
+    for c in chans:
+        good, why = _health_probe_live(c.get('code'))
+        with _HEALTH_LOCK:
+            live_res['checked'] += 1
+            if good:
+                live_res['ok'] += 1
+            else:
+                live_res['bad'].append({'name': c.get('name') or c.get('code'), 'why': why})
+        time.sleep(_HEALTH_LIVE_GAP)
+    with _HEALTH_LOCK:
+        live_res['running'] = False
+        live_res['at'] = time.time()
+
+    # ② 点播抽样（分散取，绝不逐条签名全部 24627 部）
+    if PROV.caps.get('vod'):
+        with _HEALTH_LOCK:
+            _HEALTH['vod']['running'] = True
+        items = []
+        try:
+            st, body, _ = _http_get_cached_vod_items()   # 复用列表接口，拿一批样本
+            items = body or []
+        except Exception:
+            items = []
+        total = 0
+        try:
+            meta = PROV.vod_meta()
+            total = int((meta or {}).get('total') or 0)
+        except Exception:
+            pass
+        vod_res = {'total': total, 'checked': 0, 'ok': 0, 'bad': [], 'at': time.time(), 'running': True}
+        with _HEALTH_LOCK:
+            _HEALTH['vod'] = vod_res
+        for it in items[:_HEALTH_VOD_SAMPLE]:
+            good, why = _health_probe_vod(it)
+            with _HEALTH_LOCK:
+                vod_res['checked'] += 1
+                if good:
+                    vod_res['ok'] += 1
+                else:
+                    vod_res['bad'].append({'name': str(it.get('name') or '')[:40], 'why': why})
+            time.sleep(_HEALTH_LIVE_GAP)
+        with _HEALTH_LOCK:
+            vod_res['running'] = False
+            vod_res['at'] = time.time()
+
+
+def _http_get_cached_vod_items():
+    """从点播片库取一批分散样本（limit=样本数），给巡检用，不影响页面。"""
+    try:
+        got = PROV.vod_items(limit=_HEALTH_VOD_SAMPLE * 3)
+        rows = got[1] if isinstance(got, tuple) and len(got) > 1 else (got or [])
+        if isinstance(rows, dict):                 # 兜住返回 {"items": [...]} 的适配器
+            rows = rows.get('items') or []
+        rows = list(rows or [])
+        # 均匀取样：跨整个列表等间隔挑，不集中在一类
+        if len(rows) > _HEALTH_VOD_SAMPLE:
+            step = len(rows) // _HEALTH_VOD_SAMPLE
+            rows = rows[::step][:_HEALTH_VOD_SAMPLE]
+        return 200, rows, ''
+    except Exception:
+        return 0, [], ''
+
+
+def _health_loop():
+    """启动后先跑一轮，之后每 30 分钟一轮。"""
+    while True:
+        try:
+            _health_run()
+        except Exception:
+            with _HEALTH_LOCK:
+                _HEALTH['live']['running'] = False
+                _HEALTH['vod']['running'] = False
+        time.sleep(_HEALTH_INTERVAL)
+
+
+def health_snapshot():
+    """给 /api/health 和 /api/diag 的只读快照（加锁拷贝，不阻塞）。"""
+    with _HEALTH_LOCK:
+        return {
+            'live': {**_HEALTH['live'], 'bad': list(_HEALTH['live']['bad'][:20])},
+            'vod': {**_HEALTH['vod'], 'bad': list(_HEALTH['vod']['bad'][:20])},
+            '说明': ('直播全量巡检；点播 24627 部不能逐条签名（会打爆运营商接口），'
+                     '采用用户点播时实时检查 + 后台分散抽样；实时流畅度只覆盖当前播放的那一个。'),
+        }
 
 
 # --------------------------------------------------------- 诊断自述（先说我干什么，再报哪一环）
 # 2026-11-29 用户定：诊断要以「这程序主要是干什么的」为切入点，别一上来堆报错。
 # 智能体调 /api/diag 先看到 what + 分环节 checks，就知道是线路坏了、节目单没了、
 # 播放器没装，还是片子真放不出来；errors 只是其中一块。
-DIAG_WHAT = ('IPTV外壳：把家里的电视频道搬到电脑上看 —— 频道整理成直播台表 + 三色节目单，'
-             '点播做成海报墙，点一下把地址交给本机已装的播放器（mpv / VLC / PotPlayer）。'
-             '它本身不带频道、也不自带播放器。')
+DIAG_WHAT = ('IPTV外壳：把频道整理成台表+节目单、点播做成海报墙，把地址交给本机播放器。'
+             '诊断不挑播放器——探的是视频源本身，mpv / VLC / PotPlayer / 盒子都用同一套结论：'
+             '① 诊断任意地址 /api/diagnose?u=<地址>（清单→DRM→编码→分片可达，给维修建议）；'
+             '② 所有能播视频健康总览 /api/health（直播全量 + 点播抽样）；'
+             '③ 流畅度采样只是 mpv 系的附加项（掉帧/帧率/缓冲），别的播放器没有这项，但不影响①②。')
 
 
 def _play_fail_stats():
@@ -802,7 +1117,42 @@ def build_diag():
     total, recent = _play_fail_stats()
     chk(True, '播放失败记录', ('%d 次，最近：%s' % (total, recent[0]['msg'][:100])) if recent
         else '暂时没有（真放不出来才会记）')
-    # ⑦ 缓存新鲜度（台表/节目单多久没换新）
+    # ⑥-b 播放流畅度（2026-11-30 新增：卡不卡的真实证据）
+    with _QLOCK:
+        q = dict(_QUALITY.get('last') or {})
+        q_kind = _QUALITY.get('kind', '')
+        q_samples = int(_QUALITY.get('samples') or 0)
+        q_title = _QUALITY.get('title', '')
+    if not q:
+        if q_kind and q_kind != 'mpv':
+            chk(True, '流畅度(仅mpv附加)',
+                '当前是 %s，无 IPC，不采流畅度；源健康照查 /api/diagnose，不受影响' % q_kind)
+        elif not _ours_alive():
+            chk(True, '流畅度(仅mpv附加)', '当前没在放，mpv 起播 4 秒后才采；源健康随时可查')
+        else:
+            chk(True, '流畅度(仅mpv附加)', 'mpv 已开，等待首帧后采样（附加项，非诊断主体）')
+    else:
+        stall_txt = '卡' if q.get('stalled') else '流畅'
+        detail = ('%s · %s · 丢帧+%s · 帧率%s/%s(%.0f%%) · 缓冲%s%% · %s · %s %s'
+                  % (stall_txt, q_title[:14], int(q.get('drop_delta') or 0),
+                     q.get('vfps'), q.get('cfps'), 100 * _as_num(q.get('fps_ratio')),
+                     q.get('cache'), q.get('hwdec') or '?', q.get('res') or '?',
+                     q.get('codec', '')[:24]))
+        chk(True, '流畅度(仅mpv附加)', detail)
+    # ⑦ 全量可播性（所有能播放的视频：直播全量 + 点播抽样，2026-11-30 新增）
+    hs = health_snapshot()
+    lv, vd = hs['live'], hs['vod']
+    if lv['running'] or not lv['checked']:
+        chk(True, '全量可播性', '后台巡检中（直播 %d 台）…稍后读 /api/health' % lv['total'])
+    else:
+        lv_bad = len(lv['bad'])
+        detail = ('直播 %d/%d 能播' % (lv['ok'], lv['checked'])
+                  + ('，%d 台坏：%s' % (lv_bad, '、'.join(x['name'] for x in lv['bad'][:3]))
+                     if lv_bad else '（全好）'))
+        if PROV.caps.get('vod'):
+            detail += '；点播抽样 %d/%d 能播' % (vd['ok'], vd['checked'])
+        chk(lv_bad == 0, '全量可播性', detail)
+    # ⑧ 缓存新鲜度（台表/节目单多久没换新）
     chk(True, '缓存', '台表 %d 秒前 / 节目单 %d 秒前' % (int(time.time() - _cache['ch_at']),
                                                      int(time.time() - _cache['epg_at'])))
     bad = [c for c in checks if not c['ok']]
@@ -817,6 +1167,9 @@ def build_diag():
         'verdict': ('能用' if not bad else '有问题：' + '、'.join(c['name'] for c in bad)),
         'play_fail_total': total,
         'play_fail_recent': recent,
+        'play_quality': ({'状态': '卡' if q.get('stalled') else '流畅', **q} if q else
+                         {'状态': '未采样', '播放器': q_kind, '样本数': q_samples}),
+        'health': hs,
     }
 
 
@@ -891,6 +1244,132 @@ def vod_check(pid, cid):
         while len(_bad_cache) > 300:
             _bad_cache.pop(next(iter(_bad_cache)))
     return res
+
+
+def diagnose_source(u, host='127.0.0.1'):
+    """统一「诊断维修口」：只探测视频源，跟用户拿什么播放器播完全无关（2026-11-30 用户定）。
+    任何人、任何播放器（mpv / VLC / PotPlayer / 盒子）都能用这个结论。
+    检查链：地址合法性 → 签出清单 → DRM/加密 → 首分片可达 → 分辨率/帧率/4K 负载提示。
+    返回 dict：{ok, 结论, 问题, 建议, 源信息}，全是人话。判不出来一律往「能播」靠，不误杀。"""
+    import urllib.error
+    out = {'ok': True, '结论': '能播', '问题': [], '建议': [], '源信息': {}}
+    info = out['源信息']
+    body = ''
+    kind = 'unknown'
+
+    def add_bad(problem, advice):
+        out['ok'] = False
+        out['结论'] = '可能放不了'
+        out['问题'].append(problem)
+        out['建议'].append(advice)
+
+    try:
+        m = re.match(r'^/ch/([A-Za-z0-9_\-]+)\.m3u8$', u)
+        if m:
+            kind = 'live'
+            got = PROV.live_playlist(m.group(1), host)
+            body = got[0] if isinstance(got, tuple) else got
+            info['台'] = m.group(1)
+        else:
+            tgt = play_target(u)          # /vod/... 或 /vod/ep/... → (pid, cid)
+            if tgt:
+                kind = 'vod'
+                chk = vod_check(tgt[0], tgt[1])
+                if isinstance(chk, dict) and chk.get('ok') is False:
+                    add_bad(chk.get('msg') or '这片子源站带版权限制',
+                            '这类片子请用官方 App / 机顶盒看；不是播放器或外壳的问题。')
+                got = PROV.vod_playlist(tgt[0], tgt[1], host)
+                body = got[0] if isinstance(got, tuple) else got
+                info['片子'] = '%s/%s' % tgt
+            elif u.startswith('/catchup/'):
+                kind = 'catchup'
+                # 回看要具体时段，这里只提示用户从节目单点，不主动签
+                info['回看'] = u
+    except Exception as e:
+        add_bad('签清单失败：%s' % str(e)[:80],
+                '多半是签址凭证失效或公网 IP 变了；重启外壳服务或按 token 操作稿换凭证。')
+        out['类型'] = kind
+        return out
+
+    text = body.decode('utf-8', 'ignore') if isinstance(body, bytes) else str(body or '')
+    info['类型'] = kind
+    if not text.strip():
+        add_bad('清单是空的', '这条线路没签出地址，换凭证或重启服务后再试。')
+        return out
+
+    # 清单层：DRM / 分辨率 / 帧率
+    if re.search(r'#EXT-X-KEY[^\r\n]*METHOD=(?!NONE)', text, re.I) or 'KEYFORMAT="copyrightDRM"' in text:
+        plain = _plain_seconds(text)
+        add_bad(('版权加密片，开头约 %d 秒能放、之后黑屏' % int(plain)) if plain >= 5 else '版权加密片，播放器解不了',
+                '用官方 App / 机顶盒看；跟播放器无关。')
+    res = re.search(r'RESOLUTION=(\d+)x(\d+)', text)
+    fr = re.search(r'FRAME-RATE=([\d.]+)', text)
+
+    # 首分片可达性：从清单里取第一条 http 地址，发 Range 请求看能不能拿到字节。
+    # 清单若是多级嵌套（master→variant，首条是 v.m3u8），再跟一层拿分辨率和真正分片。
+    seg_url = None
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln.startswith('http'):
+            seg_url = ln
+            break
+    if seg_url and ('m3u8' in seg_url.split('?')[0]):
+        try:
+            req = urllib.request.Request(seg_url, headers={'User-Agent': 'IPTVShell/diag'})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                nested = r.read(256 * 1024).decode('utf-8', 'ignore')
+            if not res:
+                res = re.search(r'RESOLUTION=(\d+)x(\d+)', nested)
+            if not fr:
+                fr = re.search(r'FRAME-RATE=([\d.]+)', nested)
+            for ln in nested.splitlines():
+                ln = ln.strip()
+                if ln.startswith('http'):
+                    seg_url = ln        # 换成真正的分片地址
+                    break
+        except Exception:
+            pass
+
+    if res:
+        w, h = int(res.group(1)), int(res.group(2))
+        info['分辨率'] = '%dx%d' % (w, h)
+    # 4K 台清单常只给 BANDWIDTH 不给 RESOLUTION：用码率判高负载（通用，不依赖台名）
+    bw = re.search(r'BANDWIDTH=(\d+)', text)
+    high_bitrate = bool(bw and int(bw.group(1)) >= 15000000)
+    is_4k = high_bitrate or (res and (int(res.group(1)) >= 3840 or int(res.group(2)) >= 2160))
+    if bw:
+        info['码率'] = '%.1f Mbps' % (int(bw.group(1)) / 1000000.0)
+    if is_4k:
+        info['负载'] = '高码率/4K'
+        out['建议'].append('这条流码率高（多为 4K）：卡顿通常是解码/渲染负载，属播放器与显卡范畴，'
+                         '与源站取片无关；可换硬解播放器或低码率档。')
+    if fr:
+        info['帧率'] = fr.group(1)
+
+    if seg_url:
+        info['首分片'] = seg_url.split('?')[0].split('/')[-1][:40]
+        try:
+            req = urllib.request.Request(seg_url, headers={
+                'Range': 'bytes=0-1023', 'User-Agent': 'IPTVShell/diag'})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                head = r.read(1024)
+                info['分片状态'] = r.status
+                info['分片字节'] = len(head)
+                if r.status >= 400:
+                    add_bad('首分片返回 HTTP %d' % r.status,
+                            '源站分片不可达，可能签址过期或线路坏了；换凭证或换线路。')
+        except urllib.error.HTTPError as he:
+            add_bad('首分片 HTTP %d' % he.code, '源站拒绝访问，签址可能过期；换凭证重试。')
+        except Exception:
+            # 网络抖动判不出来，往能播靠，不误杀
+            info['分片状态'] = '探测超时（不计为坏）'
+    else:
+        # 清单里没有直链 http，可能是相对路径或套了一层 master，判不出来不误杀
+        info['分片'] = '清单为相对路径/多级，跳过首分片探测'
+
+    if not out['问题']:
+        out['结论'] = '源正常，能播'
+    return out
 
 
 def play_target(u):
@@ -1008,6 +1487,27 @@ class Handler(BaseHTTPRequestHandler):
                 d['errors'] = errors
                 d['tail'] = tail
                 self._json(d, indent=2)
+                return
+
+            if path == '/api/health':
+                # 所有「可以播放的视频」的健康总览（只读缓存，不触发网络、不阻塞页面）
+                self._json({'provider': PROV.name, **health_snapshot()}, indent=2)
+                return
+
+            if path == '/api/health/refresh':
+                # 手动重跑一轮巡检（异步，立即返回）；智能体/用户排障时用
+                threading.Thread(target=_health_run, daemon=True).start()
+                self._json({'ok': True, 'msg': '已触发全量巡检，稍后读 /api/health'})
+                return
+
+            if path == '/api/diagnose':
+                # 统一诊断维修口：对任意直播/点播地址探视频源健康，
+                # 不挑播放器（mpv / VLC / PotPlayer / 盒子都能用这个结论）。
+                u = (q.get('u') or [''])[0]
+                if not u.startswith('/') or u.startswith('//'):
+                    self._json({'ok': False, 'err': '地址不合法，要形如 /ch/xxx.m3u8 或 /vod/xxx/yyy.m3u8'})
+                    return
+                self._json(diagnose_source(u, host))
                 return
 
             if path == '/refresh':
@@ -1244,6 +1744,7 @@ def main():
     if PROV.caps.get('epg'):
         ensure_epg(force=True)
     threading.Thread(target=_background, daemon=True).start()
+    threading.Thread(target=_health_loop, daemon=True).start()   # 全量可播性巡检（低并发）
 
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
     log('外壳已启动：线路=%s  端口=%d  频道=%d  点播=%s'
