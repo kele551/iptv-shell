@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $root = "F:\Harness\projects\IPTV外壳模板"
 # 打包一律用 toolchain\python\versions\3.15.2（只有它装了 PyInstaller，规则 §0 第 33 条）
 $py   = "F:\Harness\toolchain\python\versions\3.15.2\python.exe"
@@ -13,6 +13,10 @@ $args = @(
   "--add-data","$root\tools;tools",
   "--add-data","$root\data;data",
   "--add-data","$root\server.py;.",
+  # 2026-12-01 错误上报 v2：server.py 从 _internal 里 import 这个模块，
+  # 必须随包落地（否则 frozen 下 import 失败、静默走 stub，发了等于没发）
+  "--add-data","$root\错误上报.py;.",
+  "--hidden-import","错误上报",
   "--add-data","$root\运行日志.py;.",
   "--add-data","$root\README.md;.",
   "--add-data","$root\智能体接入指南.md;.",
@@ -45,6 +49,9 @@ if ($srv -notmatch "def vod_check") { throw "包内 server.py 缺播放前检查
 if ($srv -notmatch "def diagnose_source" -or $srv -notmatch "/api/diagnose" -or $srv -notmatch "/api/health") {
   throw "包内 server.py 缺诊断维修口（diagnose_source /api/diagnose /api/health），不是新版本"
 }
+# 2026-12-01 错误上报 v2：模块必须随包、主程序必须装钩子
+if (-not (Test-Path "$pkg\_internal\错误上报.py")) { throw "包内缺 错误上报.py（frozen 下会静默走 stub）" }
+if ($srv -notmatch "_report.install") { throw "包内 server.py 没装错误上报钩子，不是新版本" }
 if ($chk -notmatch "诊断维修口") { throw "包内 模板快检.py 缺诊断维修口检查项，不是新版本" }
 if ($chk -notmatch "点播放真起播放器") { throw "包内 模板快检.py 不是新版本" }
 # 2026-11-23 用户定：不许没验证就标注“这片源放不了”，包内界面与后段都必须没有拦截
@@ -68,6 +75,7 @@ if ($webSrc -ne $webPkg) { throw "包内 web/index.html 与仓库正本哈希不
 # 用户/智能体用的 probe=探路.py、check=模板快检.py，都保留。
 Remove-Item "$pkg\_internal\tools\发版前快检.py" -Force -ErrorAction SilentlyContinue
 Remove-Item "$pkg\_internal\tools\打包免安装包.ps1" -Force -ErrorAction SilentlyContinue
+Remove-Item "$pkg\_internal\tools\打包.py" -Force -ErrorAction SilentlyContinue
 
 # 隐私闸门（2026-11-21）：包里不许夹带本机专属适配器 / 本机 Harness 路径 / 运营商私密字样。
 # 探路.py 里的 F:\桌面 / F:\文档 / F:\Download 是「找片源」的默认搜索位置，属功能设计，不在此拦。

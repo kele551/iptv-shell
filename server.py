@@ -198,7 +198,19 @@ except Exception:                                  # noqa: BLE001
 
         @staticmethod
         def status():
-            return {'ok': None, 'msg': '上报模块不可用', 'ts': 0}
+            return {'ok': None, 'msg': '上报模块不可用', 'ts': 0, '队列': 0}
+
+        @staticmethod
+        def preview():
+            return {}
+
+        @staticmethod
+        def install(*a, **k):
+            return False
+
+        @staticmethod
+        def breadcrumb(*a, **k):
+            return None
     _report = _ReportStub()
 
 _ERR_WORDS = ('失败', '错误', '异常', '超时', '打不开', '连不上', 'ERR', 'error')
@@ -1569,7 +1581,8 @@ class Handler(BaseHTTPRequestHandler):
                 d['tail'] = tail
                 # 错误上报状态（opt-in）：只显示开没开 + 上次结果，绝不暴露 key/URL
                 d['错误上报'] = {'已开启': _report.enabled(BASE, CACHE_DIR),
-                                '状态': _report.status()}
+                                '状态': _report.status(),
+                                '预览': _report.preview()}
                 self._json(d, indent=2)
                 return
 
@@ -1833,10 +1846,13 @@ class Handler(BaseHTTPRequestHandler):
                     if not chk.get('ok'):
                         log('播放前检查提示（不拦）：%s %s' % (t or u, chk.get('msg')))
                         # 只进诊断（WARN），不进界面、不拦播放
+                        _report.breadcrumb('vodcheck', False)
                         _rlog_log('播放前检查', 级别='WARN', 片名=t or '',
                                   地址=u, 原因=str(chk.get('msg') or '')[:160])
                 t0 = time.time()
+                _report.breadcrumb('play:start')
                 ok, err = mpv_play('http://127.0.0.1:%d%s' % (PORT, u), t)
+                _report.breadcrumb('play:ok' if ok else 'play:fail', ok)
                 if ok:
                     log('交给 MPV：%s %s' % (t or u, u))
                     _watch_play(_mpv.get('pid'), t, u, t0)
@@ -1883,6 +1899,11 @@ def main():
         globals()['PROV'] = Provider(a.provider)
 
     os.makedirs(CACHE_DIR, exist_ok=True)
+    try:
+        _report.install(BASE, CACHE_DIR, version=BUILD_ID, build_id=BUILD_ID,
+                        provider=PROV.name, role='server')
+    except Exception:                              # noqa: BLE001
+        pass
     ensure_channels(force=True)
     if PROV.caps.get('epg'):
         ensure_epg(force=True)

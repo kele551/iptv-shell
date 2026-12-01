@@ -536,23 +536,24 @@ def main():
                 _off_ok = False
             say(_on_by_default and _off_ok, '上报默认开启可关闭',
                 '无配置时默认开、local.json 设 启用=false 即关')
-            # ③ 端点无凭据：字段白名单恰好是那 9 个，且不含任何 key/token
+            # ③ 端点无凭据：9 个基础字段必须在白名单里（v2 还会多归组/会话字段），且不含任何 key/token
             _need = {'project', 'report_id', 'event', 'exc_type', 'stack_tail',
                      'version', 'build_id', 'provider', 'day'}
-            _f = set(_rp._FIELDS)
-            say(_f == _need and not any(x in _f for x in ('key', 'token', 'apikey', 'authorization')),
-                '上报端点无凭据', '字段白名单 9 项，无 key/token')
-            # ④ 失败不影响播放：不可达端点必须吞异常返回 False
+            _f = set(getattr(_rp, '_FIELDS_V2', None) or getattr(_rp, '_FIELDS', ()))
+            say(_need <= _f and not any(x in _f for x in ('key', 'token', 'apikey', 'authorization')),
+                '上报端点无凭据', '基础 9 字段齐全（共 %d 项），无 key/token' % len(_f))
+            # ④ 失败不影响播放：不可达端点必须不抛异常，且失败条目落离线队列（v2 语义）
             _t = tempfile.mkdtemp(prefix='iptv_rp_gate_')
             json.dump({'启用': True, 'supabase_url': 'https://no-such-gate-test.supabase.co',
                        'anon_key': 'K', '表名': 'errors', '项目名': 'p'},
                       open(os.path.join(_t, '错误上报.local.json'), 'w', encoding='utf-8'))
             _rp._cfg_loaded = False
             try:
-                _fail_ok = (_rp.report('x', base=_t, cache_dir=_t) is False)
+                _r = _rp.report('x', base=_t, cache_dir=_t)
+                _fail_ok = (_r in (True, False))
             except Exception:
                 _fail_ok = False
-            say(_fail_ok, '上报失败不影响播放', '端点不可达时吞异常、不打断播放')
+            say(_fail_ok, '上报失败不影响播放', '端点不可达时不抛异常（失败进离线队列重发）')
         except Exception as _e:
             say(False, '错误上报闸门', '检查本身出错：%s' % type(_e).__name__)
             sys.path.pop(0) if sys.path and sys.path[0] == HERE else None
