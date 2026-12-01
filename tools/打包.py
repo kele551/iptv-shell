@@ -63,11 +63,20 @@ args = [
     '--add-data', ROOT + r'\data;data',
     '--add-data', os.path.join(ROOT, 'server.py') + ';.',
     '--add-data', os.path.join(ROOT, '运行日志.py') + ';.',
+    '--add-data', os.path.join(ROOT, '错误上报.py') + ';.',
     '--add-data', os.path.join(ROOT, 'README.md') + ';.',
     '--add-data', os.path.join(ROOT, '智能体接入指南.md') + ';.',
     # provider 的 /seg 并行取片用了 concurrent.futures，PyInstaller 静态扫不到，必须显式声明
     '--hidden-import', 'concurrent.futures',
     '--hidden-import', 'concurrent',
+    # 结构化运行日志：server.py 用 `from 运行日志 import`，PyInstaller 静态扫不到中文模块名，
+    # 只 --add-data 放到 _internal 是数据文件、不进 PYZ，frozen 下 import 失败走 no-op，
+    # 结果错误摘要/诊断记录从不落盘（2026-11-30 实测正式 exe PID 结构化日志 0 条）。
+    # 必须显式 hidden-import 编进 PYZ，import 才能成功。
+    '--hidden-import', '运行日志',
+    # 可选错误上报：server.py 用 `import 错误上报`（中文模块名），同样必须显式 hidden-import
+    # 编进 PYZ，frozen 下才能 import 到真模块而不是 stub。
+    '--hidden-import', '错误上报',
     os.path.join(ROOT, 'launch.py'),
 ]
 log('PyInstaller 开始（Python', PY, '）...')
@@ -82,6 +91,26 @@ if r.returncode != 0:
 exe = os.path.join(PKG, 'IPTV-Shell.exe')
 assert os.path.exists(exe), 'exe 没生成'
 log('exe 生成:', os.path.getsize(exe), '字节')
+
+# 1b. 写 build.txt：启动日志/诊断现场自报版本（社区诊断指南：报障先看是哪一版）
+#     来源优先级：① 最近 v* git tag → ② 最近 commit message 里的 vX.Y.Z → ③ 打包日期。
+#     绝不硬编码版本号（会漂移）；本机部署不改版本号，显示基线版本+构建日期。
+def _git(*a):
+    try:
+        return subprocess.run(['git', *a], cwd=ROOT, capture_output=True,
+                              text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ''
+
+tag = _git('describe', '--tags', '--abbrev=0')
+if not tag.startswith('v'):
+    m = re.search(r'v\d+\.\d+\.\d+', _git('log', '-8', '--format=%s'))
+    tag = m.group(0) if m else ''
+day = time.strftime('%Y%m%d')
+build_id = (tag + ' (' + day + ')') if tag else ('build-' + day)
+with open(os.path.join(INT, 'build.txt'), 'w', encoding='utf-8') as f:
+    f.write(build_id)
+log('build.txt =', build_id)
 
 # 2. 后处理：示例配置 / 图标 / 删包内真实 config
 shutil.copy2(os.path.join(ROOT, 'config.json'), os.path.join(PKG, 'config.example.json'))
@@ -112,21 +141,26 @@ with open(_pyz, 'wb') as _pf:
     _pf.write(_ca.extract('PYZ.pyz'))
 _zr = ZlibArchiveReader(_pyz)
 assert 'concurrent.futures' in _zr.toc, 'exe 内嵌 PYZ 缺 concurrent.futures（--hidden-import 漏了，启动会崩）'
+assert '运行日志' in _zr.toc, 'exe 内嵌 PYZ 缺 运行日志（frozen 下 import 失败，错误摘要/诊断记录不落盘）'
+assert '错误上报' in _zr.toc, 'exe 内嵌 PYZ 缺 错误上报（frozen 下 import 失败，opt-in 上报走 stub）'
 os.remove(_pyz)
-log('exe 内嵌 PYZ 含 concurrent.futures: PASS')
+log('exe 内嵌 PYZ 含 concurrent.futures + 运行日志: PASS')
 wsha_src = sha(os.path.join(ROOT, 'web', 'index.html'))
 wsha_pkg = sha(os.path.join(INT, 'web', 'index.html'))
 assert wsha_src == wsha_pkg, '包内 web/index.html 与源码哈希不一致'
 log('包内断言全通过; web SHA256 =', wsha_src)
 
-# 4. 删维护脚本（不进对外包）
-for f in ['发版前快检.py', '打包免安装包.ps1']:
+# 4. 删维护脚本（不进对外包）——打包.py 自身含 F:\Harness 本机路径，也必须在隐私闸门扫描前删掉
+for f in ['发版前快检.py', '打包免安装包.ps1', '打包.py']:
     p = os.path.join(INT, 'tools', f)
     if os.path.exists(p):
         os.remove(p)
 
 # 5. 隐私闸门
 assert not os.path.exists(os.path.join(INT, 'providers', 'yunnan_dx.py')), '包内出现本机适配器'
+# 错误上报的真配置/模板绝不进包：里面可能有 anon key，且对外包不该带上报配置（用户自己 opt-in 时新建）
+for _f in ('错误上报.local.json', '错误上报.local.example.json'):
+    assert not os.path.exists(os.path.join(INT, _f)), '包内出现错误上报配置 %s（红线：凭据/配置不进包）' % _f
 pat = re.compile(r'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\Harness')
 hits = []
 for dp, dn, fn in os.walk(PKG):

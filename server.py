@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def _resolve_base():
@@ -67,6 +68,23 @@ CONFIG_PATH = _resolve_config(BASE)
 WEB_DIR = os.path.join(BASE, 'web')
 
 START_TS = time.time()
+
+
+def _build_id():
+    """版本/build id（社区诊断指南：启动日志必须带版本，否则报障不知道是哪一版）。
+    打包脚本会把最近 git tag 写进包内 build.txt；源码态读不到就标源码态。"""
+    try:
+        p = os.path.join(BASE, 'build.txt')
+        if os.path.isfile(p):
+            v = open(p, encoding='utf-8').read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    return '源码态'
+
+
+BUILD_ID = _build_id()
 
 # 站内小图标（32x32），省得浏览器每次白拿一个 404
 FAVICON_PNG = base64.b64decode(
@@ -164,7 +182,41 @@ except Exception:                                  # noqa: BLE001
     def _rlog_summary(data_dir):                    # noqa: ARG001
         return ''
 
+# ── 可选错误上报（opt-in，2026-11-30）：脱敏后 POST 共享错误库，默认关闭 ──
+# 模块坏了 / 没配置 / 没开启都不影响放片（fail-open，全程 try/except）。
+try:
+    import 错误上报 as _report
+except Exception:                                  # noqa: BLE001
+    class _ReportStub(object):
+        @staticmethod
+        def report(*a, **k):
+            return False
+
+        @staticmethod
+        def enabled(*a, **k):
+            return False
+
+        @staticmethod
+        def status():
+            return {'ok': None, 'msg': '上报模块不可用', 'ts': 0}
+    _report = _ReportStub()
+
 _ERR_WORDS = ('失败', '错误', '异常', '超时', '打不开', '连不上', 'ERR', 'error')
+
+
+def _maybe_report(event, exc=None):
+    """真实错误点统一入口：异步上报，永不阻塞播放链路、永不抛异常（opt-in 默认关）。"""
+    try:
+        threading.Thread(
+            target=_report.report,
+            args=(event, exc),
+            kwargs={'base': BASE, 'cache_dir': CACHE_DIR, 'version': BUILD_ID,
+                    'build_id': BUILD_ID, 'provider': PROV.name if 'PROV' in globals() else ''},
+            daemon=True,
+        ).start()
+    except Exception:                              # noqa: BLE001
+        pass
+
 
 # 签址凭证失效时给用户复制给智能体的通用操作稿（线路适配器可用 token_help() 覆盖成自己那套）
 TOKEN_HELP_DEFAULT = """这条线路的签址凭证（token）失效了，接口返回了非 0。请按下面做，把凭证换新：
@@ -614,10 +666,14 @@ def _ours_alive():
     if not pid:
         return False
     try:
+        # 不用 text=True：Windows tasklist 输出中文列名是 GBK，frozen 下 locale 解码遇
+        # 0xd0 会崩 subprocess 的 _readerthread 线程（实测反复记 thread-crash）。
+        # 拿 bytes 自己容错解码，只匹配 PID 数字，中文列名是啥都无所谓。
         r = subprocess.run(['C:\\Windows\\System32\\tasklist.exe', '/FI', 'PID eq %d' % pid,
-                            '/FO', 'CSV', '/NH'], capture_output=True, text=True, timeout=10,
+                            '/FO', 'CSV', '/NH'], capture_output=True, timeout=10,
                            creationflags=0x08000000)
-        return ('"%d"' % pid) in (r.stdout or '')
+        out = (r.stdout or b'').decode('utf-8', 'replace') if isinstance(r.stdout, bytes) else (r.stdout or '')
+        return ('"%d"' % pid) in out
     except Exception:
         return False
 
@@ -850,6 +906,7 @@ def _watch_play(pid, title, u_rel, t0, wait=9.0):
             reason = '播放器 %d 秒内自己退出' % int(wait)
         if reason:
             _rlog_error('播放失败', 片名=title or '', 地址=u_rel, 返回码=code or '-', 原因=reason)
+            _maybe_report('播放失败')      # opt-in 时上报（脱敏后只发类型，不发片名/地址）
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -1048,8 +1105,9 @@ def health_snapshot():
         return {
             'live': {**_HEALTH['live'], 'bad': list(_HEALTH['live']['bad'][:20])},
             'vod': {**_HEALTH['vod'], 'bad': list(_HEALTH['vod']['bad'][:20])},
-            '说明': ('直播全量巡检；点播 24627 部不能逐条签名（会打爆运营商接口），'
-                     '采用用户点播时实时检查 + 后台分散抽样；实时流畅度只覆盖当前播放的那一个。'),
+            '说明': ('直播全量巡检；点播 %d 部不能逐条签名（会打爆运营商接口），'
+                     '采用用户点播时实时检查 + 后台分散抽样；实时流畅度只覆盖当前播放的那一个。'
+                     % int(_HEALTH['vod']['total'] or 0)),
         }
 
 
@@ -1061,7 +1119,9 @@ DIAG_WHAT = ('IPTV外壳：把频道整理成台表+节目单、点播做成海�
              '诊断不挑播放器——探的是视频源本身，mpv / VLC / PotPlayer / 盒子都用同一套结论：'
              '① 诊断任意地址 /api/diagnose?u=<地址>（清单→DRM→编码→分片可达，给维修建议）；'
              '② 所有能播视频健康总览 /api/health（直播全量 + 点播抽样）；'
-             '③ 流畅度采样只是 mpv 系的附加项（掉帧/帧率/缓冲），别的播放器没有这项，但不影响①②。')
+             '③ 流畅度采样只是 mpv 系的附加项（掉帧/帧率/缓冲），别的播放器没有这项，但不影响①②；'
+             '④ 诊断报「可自修」时调 /api/autofix 重签地址+刷新节目单并自证（纯本地、不碰播放器配置）；'
+             '⑤ 错误上报默认关闭(opt-in)，开启后只发脱敏的错误类型/版本/线路到共享库，不发地址/路径/片名/IP。')
 
 
 def _play_fail_stats():
@@ -1158,6 +1218,7 @@ def build_diag():
     bad = [c for c in checks if not c['ok']]
     return {
         'app': 'IPTV外壳',
+        'build': BUILD_ID,
         'what': DIAG_WHAT,
         'line': PROV.name,
         'port': PORT,
@@ -1252,7 +1313,8 @@ def diagnose_source(u, host='127.0.0.1'):
     检查链：地址合法性 → 签出清单 → DRM/加密 → 首分片可达 → 分辨率/帧率/4K 负载提示。
     返回 dict：{ok, 结论, 问题, 建议, 源信息}，全是人话。判不出来一律往「能播」靠，不误杀。"""
     import urllib.error
-    out = {'ok': True, '结论': '能播', '问题': [], '建议': [], '源信息': {}}
+    out = {'ok': True, '结论': '能播', '问题': [], '建议': [], '源信息': {},
+           '可自修': False, '自修动作': ''}
     info = out['源信息']
     body = ''
     kind = 'unknown'
@@ -1262,6 +1324,13 @@ def diagnose_source(u, host='127.0.0.1'):
         out['结论'] = '可能放不了'
         out['问题'].append(problem)
         out['建议'].append(advice)
+        # 2026-11-30 用户定「诊断接口要记录错误信息」：探到的真问题落进错误摘要，
+        # 下次 /api/diag 能看到；只在真判坏时记 WARN，高码率等建议类不记（不污染）。
+        try:
+            _rlog_log('诊断源异常', 级别='WARN', 地址=u[:120], 类型=kind, 原因=str(problem)[:200])
+            _maybe_report('诊断源异常')   # opt-in 时上报（脱敏后只发类型，不发地址）
+        except Exception:
+            pass
 
     try:
         m = re.match(r'^/ch/([A-Za-z0-9_\-]+)\.m3u8$', u)
@@ -1286,15 +1355,27 @@ def diagnose_source(u, host='127.0.0.1'):
                 # 回看要具体时段，这里只提示用户从节目单点，不主动签
                 info['回看'] = u
     except Exception as e:
-        add_bad('签清单失败：%s' % str(e)[:80],
-                '多半是签址凭证失效或公网 IP 变了；重启外壳服务或按 token 操作稿换凭证。')
+        es = str(e)
+        # 台号不在台表里（异常串里带着那个 code）≠ 凭证失效，别再误导向换凭证
+        code_hint = (re.match(r'^/ch/([A-Za-z0-9_\-]+)\.m3u8$', u) or [None, ''])[1]
+        if code_hint and code_hint in es:
+            add_bad('台表里没有这个台：%s' % code_hint,
+                    '这个台号不在当前线路的频道表里；从台表点一个真实频道再诊断，或刷新台表。')
+        else:
+            add_bad('签清单失败：%s' % es[:80],
+                    '多半是签址凭证失效或公网 IP 变了；可点自动修复重签，或用 token 操作稿换凭证。')
+            # 安全自修：签址问题可本地重签自证，不动用户配置、不联网外发
+            out['可自修'] = True
+            out['自修动作'] = '重签频道地址'
         out['类型'] = kind
         return out
 
     text = body.decode('utf-8', 'ignore') if isinstance(body, bytes) else str(body or '')
     info['类型'] = kind
     if not text.strip():
-        add_bad('清单是空的', '这条线路没签出地址，换凭证或重启服务后再试。')
+        add_bad('清单是空的', '这条线路没签出地址，可点自动修复重签后再试。')
+        out['可自修'] = True
+        out['自修动作'] = '重签频道地址'
         return out
 
     # 清单层：DRM / 分辨率 / 帧率
@@ -1486,6 +1567,9 @@ class Handler(BaseHTTPRequestHandler):
                 d['provider'] = PROV.name
                 d['errors'] = errors
                 d['tail'] = tail
+                # 错误上报状态（opt-in）：只显示开没开 + 上次结果，绝不暴露 key/URL
+                d['错误上报'] = {'已开启': _report.enabled(BASE, CACHE_DIR),
+                                '状态': _report.status()}
                 self._json(d, indent=2)
                 return
 
@@ -1514,6 +1598,64 @@ class Handler(BaseHTTPRequestHandler):
                 ensure_channels(force=True)
                 ensure_epg(force=True)
                 self._send(200, 'ok, %d channels' % len(_cache['ch']))
+                return
+
+            if path == '/api/autofix':
+                # 安全自动修（2026-11-30 用户选「加安全自动修一档」）：
+                # 只做两类无害动作——重签频道地址 + 刷新节目单，全程本地、不碰用户配置、
+                # 不联网外发、不改播放器。做完全量自证：台表非空、抽一个台能签出清单。
+                # 修不了的问题（DRM / 线路坏 / 台号不存在）如实说修不了，绝不假装修好。
+                before = len(_cache['ch'] or [])
+                try:
+                    ensure_channels(force=True)
+                    if PROV.caps.get('epg'):
+                        ensure_epg(force=True)
+                except Exception as e:
+                    log('自动修复失败：%s' % e)
+                    self._json({'ok': False, 'msg': '自动修复没成功：%s' % str(e)[:120]})
+                    return
+                after = len(_cache['ch'] or [])
+                te = ''
+                try:
+                    te = PROV.token_error() or ''
+                except Exception:
+                    pass
+                ok = after > 0 and not te
+                # 自证：抽第一个台签一次清单，确认真能播
+                proof = ''
+                if ok and after:
+                    try:
+                        code = (_cache['ch'][0] or {}).get('code')
+                        got = PROV.live_playlist(code, host)
+                        body0 = got[0] if isinstance(got, tuple) else got
+                        txt = body0.decode('utf-8', 'ignore') if isinstance(body0, bytes) else str(body0 or '')
+                        proof = '自证：%s 签出 %d 字节清单' % (code, len(txt)) if txt.strip() else '自证：抽台清单为空'
+                        if not txt.strip():
+                            ok = False
+                    except Exception as e:
+                        proof = '自证失败：%s' % str(e)[:100]
+                        ok = False
+                _rlog_log('自动修复', 级别='INFO' if ok else 'WARN',
+                          台表='%d→%d' % (before, after), 结果='成功' if ok else '未成功', 证据=proof[:200])
+                if not ok:
+                    _maybe_report('自动修复未成功')   # opt-in 时上报
+                self._json({'ok': ok, 'msg': ('已重签并自证（%s）' % proof) if ok
+                            else ('重签完成但自证没过：%s %s' % (proof, te or '')).strip(),
+                            '台表数': after, 'token_error': te or ''})
+                return
+
+            if path == '/api/report/test':
+                # 手动验证 opt-in 上报链路（仅本机排障用）：没开启直接说没开；开启则发一条测试行。
+                # 只回报「开没开 / 成功没有」，不回显 key、URL、字段内容。
+                if not _report.enabled(BASE, CACHE_DIR):
+                    self._json({'ok': False, '已开启': False,
+                                'msg': '错误上报未开启（opt-in 默认关闭）；在 错误上报.local.json 里设 启用=true'})
+                    return
+                _report.report('上报链路测试', base=BASE, cache_dir=CACHE_DIR,
+                               version=BUILD_ID, build_id=BUILD_ID,
+                               provider=PROV.name if 'PROV' in globals() else '')
+                st = _report.status()
+                self._json({'ok': bool(st.get('ok')), '已开启': True, '状态': st})
                 return
 
             if path == '/api/token.help.txt':
@@ -1701,6 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     # 真放不出来才记账（不预判、不改 UI）：诊断接口 /api/diag 的 errors 里能看到
                     _rlog_error('播放失败', 片名=t or '', 地址=u, 原因=err or '播放器没起来')
+                    _maybe_report('播放失败')
                 self._json({'ok': ok, 'err': err})
                 return
 
@@ -1747,8 +1890,8 @@ def main():
     threading.Thread(target=_health_loop, daemon=True).start()   # 全量可播性巡检（低并发）
 
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
-    log('外壳已启动：线路=%s  端口=%d  频道=%d  点播=%s'
-        % (PROV.name, PORT, len(_cache['ch']), '有' if PROV.caps.get('vod') else '无'))
+    log('外壳已启动：版本=%s  线路=%s  端口=%d  频道=%d  点播=%s'
+        % (BUILD_ID, PROV.name, PORT, len(_cache['ch']), '有' if PROV.caps.get('vod') else '无'))
     print('本机  http://127.0.0.1:%d/' % PORT)
     print('局域网 http://%s:%d/' % (lan_ip(), PORT))
     try:

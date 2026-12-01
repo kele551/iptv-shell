@@ -8,6 +8,8 @@ __pycache__/
 *.log
 *.bak
 *.old
+# 可选错误上报的本机配置（含 anon key，虽是公开 key 也不进仓库，防误用/防灌水）
+错误上报.local.json
 # 用户自己的线路清单不进仓库（本项目只带虚构演示数据）
 data/*.local.m3u
 data/*.local.xml

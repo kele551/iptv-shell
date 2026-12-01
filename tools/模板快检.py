@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -278,6 +279,11 @@ def main():
             c2 = dict(cfg)
             c2['port'] = port
             c2['mpv_pipe'] = '\\\\.\\pipe\\' + tag
+            # 2026-12-01：快检测试错误（假片/播放器没拉流等）绝不能写进用户真实
+            # 诊断日志（%LOCALAPPDATA%\IPTV外壳），否则发版闸门复查 /api/diag
+            # 会读到一堆测试残留、误判"程序有错不许发"。本次专用 cache 隔离。
+            c2['cache_dir'] = os.path.join(os.environ.get('TEMP') or '/tmp',
+                                           'iptv_check_cache_%d' % port)
             tcfg = os.path.join(os.environ.get('TEMP') or '/tmp', 'iptv_check_cfg_%d.json' % port)
             with open(tcfg, 'w', encoding='utf-8') as f:
                 json.dump(c2, f, ensure_ascii=False, indent=2)
@@ -445,8 +451,22 @@ def main():
         say(st == 200 and isinstance(hh.get('live'), dict) and isinstance(hh.get('vod'), dict)
             and bool(hh.get('说明')),
             '健康总览接口', 'live/vod/说明 齐全（live.total=%s）' % (hh.get('live') or {}).get('total'))
+        # 启动日志带版本号：诊断现场自报 build，报障先知道是哪一版
+        say(isinstance(dj.get('build'), str) and bool(dj.get('build')),
+            '启动日志带版本号', 'build=%s' % (dj.get('build') or '缺失'))
+        # 诊断显示上报状态（2026-12-01）：/api/diag 必须带「错误上报」段，
+        # 只报开没开 + 上次结果，绝不暴露 key/URL/路径（否则用户报障一把 key 全发出去）。
+        _er = dj.get('错误上报')
+        _er_txt = json.dumps(_er, ensure_ascii=False) if _er is not None else ''
+        _er_leak = [m for m in ('supabase.co', 'sb_publishable_', 'eyJ', 'anon_key',
+                                'http://', 'https://', 'C:\\') if m.lower() in _er_txt.lower()]
+        say(isinstance(_er, dict) and '已开启' in _er and '状态' in _er and not _er_leak,
+            '诊断显示上报状态',
+            ('已开启=%s，无 key/URL 泄漏' % _er.get('已开启')) if not _er_leak
+            else ('泄漏：%s' % ','.join(_er_leak)))
         # 统一诊断维修口：不挑播放器，探任意地址的源健康。用真线路的第一个台验证。
         dg_u = ''
+        canfix_ok = True   # 诊断返回是否带「可自修」字段（mock 线路无真实地址则跳过这项子断言）
         for gg in (live.get('groups') or []):
             if gg.get('items'):
                 dg_u = '/ch/%s.m3u8' % gg['items'][0]['code']
@@ -454,12 +474,78 @@ def main():
         if dg_u:
             st, body, _ = get(base + '/api/diagnose?u=' + urllib.parse.quote(dg_u), timeout=25)
             dg = safe_json(body)
+            canfix_ok = isinstance(dg.get('可自修'), bool) and isinstance(dg.get('自修动作'), str)
             say(st == 200 and isinstance(dg.get('ok'), bool) and bool(dg.get('结论'))
-                and isinstance(dg.get('源信息'), dict),
+                and isinstance(dg.get('源信息'), dict) and canfix_ok,
                 '诊断维修口(不挑播放器)',
                 '%s → %s' % (dg_u[:24], dg.get('结论') or 'HTTP %d' % st))
         else:
             print('  [skip] 演示线路没有真实地址，跳过诊断维修口实测')
+
+        # 安全自动修：诊断带「可自修」字段 + /api/autofix 口存在（本地重签+自证，不碰播放器配置）
+        st, body, _ = get(base + '/api/autofix', timeout=25)
+        af = safe_json(body)
+        say(st == 200 and isinstance(af.get('ok'), bool) and 'msg' in af and canfix_ok,
+            '安全自动修复口', '/api/autofix → %s' % (str(af.get('msg') or '')[:40] if af else 'HTTP %d' % st))
+
+        # 脱敏自检（社区诊断共识：脱敏规则要被测试锁定）：对外源码无明文 token / 私人邮箱 / 本机绝对路径
+        _leak = []
+        _scan_files = ['server.py', '运行日志.py', '错误上报.py', 'README.md', '智能体接入指南.md']
+        _bad_pat = [re.compile(r'[A-Za-z]:\\\\Harness'), re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.(com|cn|qq|163)')]
+        for _fn in _scan_files:
+            _fp = os.path.join(HERE, _fn)
+            if not os.path.isfile(_fp):
+                continue
+            try:
+                _txt = open(_fp, encoding='utf-8', errors='ignore').read()
+            except Exception:
+                continue
+            for _ln, _line in enumerate(_txt.splitlines(), 1):
+                for _bp in _bad_pat:
+                    if _bp.search(_line):
+                        _leak.append('%s:%d' % (_fn, _ln))
+        say(not _leak, '诊断脱敏自检',
+            '对外源码无本机路径/私人邮箱' if not _leak else '泄漏：%s' % ','.join(_leak[:5]))
+
+        # ── 可选错误上报闸门（2026-11-30）：4 项硬检查，机器可判，靠行为不靠注释 ──
+        # ① 白名单脱敏：构造带 URL/IP/路径/token 的原文，_scrub 后一项都不能漏
+        # ② 默认关闭：无配置文件时 enabled=False 且 report 不发（返回 False）
+        # ③ 端点无凭据：白名单字段里没有 key/token；配置只接受 supabase.co 域
+        # ④ 上报失败不影响播放：端点不可达时 report 吞异常返回 False（不抛）
+        try:
+            sys.path.insert(0, HERE)
+            import 错误上报 as _rp
+            _dirty = ('连 https://cdn.example.com/a.m3u8?token=SECRET123456 失败 '
+                      'C:\\Users\\someone\\x 10.0.0.7 a@b.com Bearer abcdef1234567890')
+            _clean = _rp._scrub(_dirty)
+            _leaked = [m for m in ('SECRET123456', 'https://cdn.example.com', 'C:\\Users',
+                                    '10.0.0.7', 'a@b.com', 'abcdef1234567890') if m in _clean]
+            say(not _leaked, '上报白名单脱敏',
+                'URL/IP/路径/token 全抹掉' if not _leaked else '泄漏：%s' % ','.join(_leaked))
+            # ② 默认关闭
+            _nope = os.path.join(HERE, '__no_report_cfg__')
+            say((_rp.enabled(_nope, _nope) is False) and (_rp.report('x', base=_nope, cache_dir=_nope) is False),
+                '上报默认关闭(opt-in)', '无配置时不发任何请求')
+            # ③ 端点无凭据：字段白名单恰好是那 9 个，且不含任何 key/token
+            _need = {'project', 'report_id', 'event', 'exc_type', 'stack_tail',
+                     'version', 'build_id', 'provider', 'day'}
+            _f = set(_rp._FIELDS)
+            say(_f == _need and not any(x in _f for x in ('key', 'token', 'apikey', 'authorization')),
+                '上报端点无凭据', '字段白名单 9 项，无 key/token')
+            # ④ 失败不影响播放：不可达端点必须吞异常返回 False
+            _t = tempfile.mkdtemp(prefix='iptv_rp_gate_')
+            json.dump({'启用': True, 'supabase_url': 'https://no-such-gate-test.supabase.co',
+                       'anon_key': 'K', '表名': 'errors', '项目名': 'p'},
+                      open(os.path.join(_t, '错误上报.local.json'), 'w', encoding='utf-8'))
+            _rp._cfg_loaded = False
+            try:
+                _fail_ok = (_rp.report('x', base=_t, cache_dir=_t) is False)
+            except Exception:
+                _fail_ok = False
+            say(_fail_ok, '上报失败不影响播放', '端点不可达时吞异常、不打断播放')
+        except Exception as _e:
+            say(False, '错误上报闸门', '检查本身出错：%s' % type(_e).__name__)
+            sys.path.pop(0) if sys.path and sys.path[0] == HERE else None
 
         # --- 真播放：清单 → 分片 → 本机播放器解码，这一项是「打开就能看」的硬证据
         # 演示线路（mock）没有真实流，跳过这一段，免得白等
