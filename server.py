@@ -135,6 +135,9 @@ def load_config():
         'sub': '本机外壳',
         'provider': 'mock',
         'ttl': {'live': 600, 'epg': 900},
+        # 2026-12-01：播放器让用户在界面里挑（/api/player.json + 设置弹窗），不再写死谁优先。
+        # player_exe 非空 = 用户亲手选的那一个，优先用；空 = 自动挑（mpv 系 > VLC > PotPlayer）。
+        'player_exe': '',
         'mpv': [
             r'D:\Program Files (x86)\mpv-Yaozhi\Yaoplayer.exe',
             r'D:\软件\播放器\mpv\mpv.exe',
@@ -217,7 +220,17 @@ _ERR_WORDS = ('失败', '错误', '异常', '超时', '打不开', '连不上', 
 
 
 def _maybe_report(event, exc=None):
-    """真实错误点统一入口：异步上报，永不阻塞播放链路、永不抛异常（opt-in 默认关）。"""
+    """真实错误点统一入口：异步上报，永不阻塞播放链路、永不抛异常（opt-in 默认关）。
+
+    2026-12-01：演示源（mock / 转发示例）和源码态跑出来的「播放失败」属于快检自测，
+    不是用户真实错误 —— 直接不上报，免得污染共享库的 Top。
+    """
+    try:
+        prov = PROV.name if 'PROV' in globals() else ''
+        if prov in ('mock', '转发示例') or str(BUILD_ID) in ('源码态', '源码', 'dev'):
+            return
+    except Exception:                              # noqa: BLE001
+        pass
     try:
         threading.Thread(
             target=_report.report,
@@ -590,22 +603,17 @@ def _player_kind(exe):
 
 
 def player_path():
-    """按顺序找一个本机播放器：config 写的 → PATH → 常见安装位置。
+    """按顺序找一个本机播放器：用户在界面里选的那一个 → config 写的 → PATH → 常见安装位置。
     mpv / Yaoplayer / VLC / PotPlayer 都认，找不到就返回 None（绝不内嵌网页播放）。"""
+    chosen = (CFG.get('player_exe') or '').strip()
+    if chosen and os.path.isfile(chosen):
+        return chosen
     cands = list(CFG.get('mpv') or [])
     for name in ('mpv', 'vlc'):
         w = shutil.which(name)
         if w:
             cands.append(w)
-    pf = os.environ.get('ProgramFiles', '')
-    pf86 = os.environ.get('ProgramFiles(x86)', '')
-    cands += [
-        os.path.join(pf, 'VideoLAN', 'VLC', 'vlc.exe'),
-        os.path.join(pf86, 'VideoLAN', 'VLC', 'vlc.exe'),
-        os.path.join(pf, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'),
-        os.path.join(pf86, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'),
-        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'mpv', 'mpv.exe'),
-    ]
+    cands += _common_player_paths()      # 各盘 Program Files 下的常见位置（含装在 D 盘的）
     for p in cands:
         if p and os.path.exists(p):
             return p
@@ -614,6 +622,106 @@ def player_path():
 
 def mpv_path():
     return player_path()
+
+
+# ---- 2026-12-01 用户定：播放器由用户自己选，界面里挑，不写死 ---------------------------------
+_KIND_LABEL = {'mpv': 'mpv 系（含 Yaoplayer / mpv-Atmos）', 'vlc': 'VLC',
+               'pot': 'PotPlayer', 'other': '其它播放器'}
+
+
+def _common_player_paths():
+    """本机常见安装位置（只用于「列出来给你挑」，不参与自动挑选的顺序）。
+    2026-12-01：有的机器把播放器装在 D:\\Program Files (x86)\\… 这种非系统盘的「Program Files」里，
+    只查环境变量会给「明明装了却说没有」，所以把每个固定盘符都扫一遍这几种标准子路径。"""
+    try:
+        drives = [d.rstrip('\\') for d in os.listdrives()] if hasattr(os, 'listdrives') else []
+    except Exception:
+        drives = []
+    if not drives:
+        drives = ['C:']
+        for letter in 'DEFG':
+            if os.path.isdir(letter + '\\'):
+                drives.append(letter + ':')
+    out = []
+    for drv in drives:
+        for pf in ('Program Files', 'Program Files (x86)'):
+            root = os.path.join(drv + '\\', pf)
+            out += [
+                os.path.join(root, 'Yaoplayer', 'Yaoplayer.exe'),
+                os.path.join(root, 'mpv-Yaozhi', 'Yaoplayer.exe'),
+                os.path.join(root, 'mpv', 'mpv.exe'),
+                os.path.join(root, 'VideoLAN', 'VLC', 'vlc.exe'),
+                os.path.join(root, 'DAUM', 'PotPlayer', 'PotPlayerMini64.exe'),
+            ]
+    la = os.environ.get('LOCALAPPDATA', '')
+    out += [
+        os.path.join(la, 'Yaoplayer', 'Yaoplayer.exe'),
+        os.path.join(la, 'Programs', 'mpv', 'mpv.exe'),
+    ]
+    return [p for p in out if p]
+
+
+def player_candidates():
+    """候选播放器：用户选的 → config 里 mpv 列表 → PATH → 常见位置。
+
+    2026-12-01：只列**这台电脑上真的存在**的播放器。以前把常见落点全列出来、
+    不存在的挂一行「文件不在」，用户看到一堆灰条以为是没装好（他只关心能用的）。
+    """
+    seen, out = set(), []
+
+    def add(p, source):
+        if not p:
+            return
+        try:
+            key = os.path.normcase(os.path.abspath(str(p)))
+        except Exception:
+            key = str(p)
+        if key in seen:
+            return
+        if not os.path.isfile(str(p)):
+            return
+        seen.add(key)
+        out.append({'path': str(p), 'name': os.path.basename(str(p)),
+                    'kind': _player_kind(str(p)),
+                    'kind_label': _KIND_LABEL.get(_player_kind(str(p)), ''),
+                    'exists': True, 'source': source})
+
+    add(CFG.get('player_exe'), 'chosen')
+    for p in (CFG.get('mpv') or []):
+        add(p, 'config')
+    for name in ('mpv', 'vlc'):
+        add(shutil.which(name), 'path')
+    for p in _common_player_paths():
+        add(p, 'common')
+    out.sort(key=lambda x: (not x['exists'], x['source'] != 'chosen'))
+    return out
+
+
+def player_payload():
+    cur = player_path()
+    return {'ok': True, 'current': cur or '', 'auto': not (CFG.get('player_exe') or '').strip(),
+            'choices': player_candidates()}
+
+
+def set_player_choice(exe):
+    """用户亲手选的播放器写进 config.json（空字符串 = 恢复自动挑）。"""
+    exe = (exe or '').strip().strip('"')
+    if exe and not os.path.isfile(exe):
+        return False, '找不到这个文件：%s' % exe
+    raw = {}
+    if os.path.isfile(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding='utf-8-sig') as f:
+                raw = json.load(f) or {}
+        except Exception:
+            raw = {}
+    raw['player_exe'] = exe
+    tmp = CONFIG_PATH + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(raw, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+    CFG['player_exe'] = exe
+    return True, ('已改用 %s' % os.path.basename(exe)) if exe else '已恢复自动挑选'
 
 
 def _mpv_pipe_cmd(obj):
@@ -901,10 +1009,15 @@ def _kill_stray():
 _PLAY_ERR_MIN = 400
 
 
-def _watch_play(pid, title, u_rel, t0, wait=9.0):
+def _watch_play(pid, title, u_rel, t0, wait=20.0):
     """起播后盯一眼：播放器到底有没有去拉我们这条流、我们回了几百。
     没拉 = 没画面；拉回来 4xx/5xx = 源本身放不了；进程秒退也记一笔。
-    只记账（进 /api/diag 的 errors），不改界面、不拦播放。"""
+    只记账（进 /api/diag 的 errors），不改界面、不拦播放。
+
+    2026-12-01：等的时间从 9 秒放到 20 秒 —— Yaoplayer 这种四百多兆的套壳，
+    冷启动经常十几秒才真正开始拉流，9 秒就判「没出画面」会记一堆假错误
+    （用户能看，诊断里却全是红）。真放不了（假地址/坏源）照样 20 秒后记一笔。
+    """
     def run():
         time.sleep(wait)
         reason = ''
@@ -1542,6 +1655,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'provider': PROV.name, 'title': PROV.title, 'sub': PROV.sub,
                             'caps': PROV.caps, 'desc': PROV.desc, 'port': PORT,
                             'contract': '见 智能体接入指南.md'}, indent=2)
+                return
+
+            if path == '/api/player.json':
+                # 2026-12-01：播放器由用户自己选，前端弹窗读这个
+                self._json(player_payload(), indent=2)
+                return
+
+            if path == '/api/player.set':
+                # 与 /refresh、/api/autofix 同一套「GET 动作」口径：?exe=<完整路径> 或 ?exe= 恢复自动
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                exe = (qs.get('exe') or [''])[0]
+                ok, msg = set_player_choice(exe)
+                body = player_payload()
+                body.update({'ok': ok, 'msg': msg})
+                self._json(body, 200 if ok else 400, indent=2)
                 return
 
             if path == '/status':

@@ -13,9 +13,12 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -259,7 +262,7 @@ def check_diag_play():
         u = "/快检-根本没有这片子.m3u8"
         urllib.request.urlopen(base + "/play?u=" + urllib.parse.quote(u) + "&t="
                                + urllib.parse.quote("快检假片"), timeout=25).read()
-        time.sleep(11)                       # 等看门狗（9 秒）跑完
+        time.sleep(23)                       # 等看门狗（20 秒，2026-12-01 由 9 秒放宽）跑完
         d = json.loads(urllib.request.urlopen(base + "/api/diag", timeout=20)
                        .read().decode("utf-8"))
         errs = d.get("errors") or []
@@ -450,6 +453,73 @@ def check_upgrade():
     add(ok, "免安装包结构完整", detail)
 
 
+# ---------- 播放器由用户自己挑（2026-12-01 用户定：不要指定） ----------
+def check_player_pick():
+    """候选列表要读得到、能存进配置、能恢复自动挑。用临时配置，绝不碰真装的 config.json。"""
+    tmp = tempfile.mkdtemp(prefix="iptv-pl-")
+    cfg = os.path.join(tmp, "config.json")
+    dummy = os.path.join(tmp, "fake-player.exe")
+    with open(cfg, "w", encoding="utf-8") as f:
+        json.dump({"port": 0, "provider": "mock", "player_exe": "", "mpv": []}, f)
+    open(dummy, "wb").close()
+    port = free_port()
+    env = dict(os.environ)
+    env["IPTV_CONFIG"] = cfg
+    proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port)],
+                            cwd=PROJ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    try:
+        base = "http://127.0.0.1:%d" % port
+        up = False
+        for _ in range(60):
+            try:
+                urllib.request.urlopen(base + "/status", timeout=2).read()
+                up = True
+                break
+            except Exception:
+                time.sleep(0.3)
+        if not up:
+            add(False, "播放器可选（不写死）", "服务没起来")
+            return
+        data = json.loads(urllib.request.urlopen(base + "/api/player.json", timeout=5).read().decode("utf-8"))
+        keys_ok = data.get("ok") is True and isinstance(data.get("choices"), list) and "current" in data
+        shape_ok = all(("path" in c and "exists" in c and "kind" in c) for c in (data.get("choices") or []))
+        # 2026-12-01 用户要求：不在的文件不要出现在候选里（他看到的是一堆「文件不在」灰条）
+        only_real = all(os.path.isfile(c.get("path") or "") for c in (data.get("choices") or []))
+        add(keys_ok and shape_ok and only_real, "播放器可选（不写死）",
+            "候选 %d 个（只列真存在：%s），当前=%s"
+            % (len(data.get("choices") or []), "是" if only_real else "否",
+               os.path.basename(data.get("current") or "") or "自动"))
+        # 存一个用户选的 → 配置里要落下去
+        q = urllib.parse.quote(dummy)
+        r1 = json.loads(urllib.request.urlopen(base + "/api/player.set?exe=" + q, timeout=5).read().decode("utf-8"))
+        saved = json.loads(open(cfg, encoding="utf-8").read()).get("player_exe") == dummy
+        # 恢复自动
+        r2 = json.loads(urllib.request.urlopen(base + "/api/player.set?exe=", timeout=5).read().decode("utf-8"))
+        cleared = json.loads(open(cfg, encoding="utf-8").read()).get("player_exe") == ""
+        add(r1.get("ok") and saved and r2.get("ok") and cleared, "播放器选择能存能恢复",
+            "写入=%s 落盘=%s 恢复自动=%s" % (r1.get("ok"), saved, cleared))
+        # 不存在的路径必须拒绝，别把外壳弄成点播放没反应
+        bad = "<html>"
+        try:
+            urllib.request.urlopen(base + "/api/player.set?exe=" + urllib.parse.quote(os.path.join(tmp, "nope.exe")),
+                                   timeout=5).read()
+        except urllib.error.HTTPError as e:
+            bad = "%d" % e.code
+        except Exception as e:
+            bad = repr(e)
+        add(bad == "400", "播放器路径不存在要拒绝", "返回 %s" % bad)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true")
@@ -462,6 +532,7 @@ def main():
     check_features()
     check_live_names()
     check_token_warn()
+    check_player_pick()
     check_diag_play()
     if not a.no_ui:
         check_ui()

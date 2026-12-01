@@ -57,20 +57,46 @@ def _subsystem(path):
 
 
 def _any_player():
-    """配置或常见路径里有没有能真播的播放器（带窗口的也算，只是不拿它做静默解码）"""
+    """配置或常见路径里有没有能真播的播放器（带窗口的也算，只是不拿它做静默解码）。
+
+    2026-12-01：原来只认两条写死路径，播放器装在别的盘（比如 D 盘自定义目录）时
+    明明能用却判成「没装播放器」，导致点播放/换台/4K 三项被整段跳过。
+    现在改成和 server.py 同口径：用户手选的 player_exe → 配置 mpv 列表 →
+    全盘 Program Files 常见落点。
+    """
     for p in cfg_paths():
         try:
             with open(p, encoding='utf-8-sig') as f:
-                for x in (json.load(f).get('mpv') or []):
-                    if x and os.path.isfile(x):
-                        return True
+                j = json.load(f)
+            for x in ([j.get('player_exe')] + list(j.get('mpv') or [])):
+                if x and os.path.isfile(x):
+                    return True
         except Exception:
             pass
-    for p in (r'D:\Program Files (x86)\mpv-Yaozhi\Yaoplayer.exe',
-              r'D:\软件\播放器\mpv\mpv.exe'):
+    for p in _common_players():
         if os.path.isfile(p):
             return True
-    return bool(shutil.which('mpv.exe'))
+    return bool(shutil.which('mpv.exe') or shutil.which('vlc.exe'))
+
+
+def _common_players():
+    """所有盘符下的常见播放器落点（和 server.py 的 _common_player_paths 保持一致）"""
+    out = []
+    subs = (('Yaoplayer', 'Yaoplayer.exe'),
+            ('mpv-Yaozhi', 'Yaoplayer.exe'),
+            ('mpv', 'mpv.exe'),
+            ('VideoLAN', os.path.join('VLC', 'vlc.exe')),
+            ('DAUM', os.path.join('PotPlayer', 'PotPlayerMini64.exe')))
+    roots = ['C:\\', 'D:\\', 'E:\\', 'F:\\']
+    for r in roots:
+        for pf in ('Program Files', 'Program Files (x86)'):
+            for a, b in subs:
+                out.append(os.path.join(r, pf, a, b))
+    la = os.environ.get('LOCALAPPDATA', '')
+    if la:
+        for a, b in subs:
+            out.append(os.path.join(la, 'Programs', a, b))
+    return out
 
 
 def find_mpv():
@@ -189,6 +215,61 @@ def _player_cmdlines(tag):
         return (out.stdout or b'').decode('utf-8', 'ignore')
     except Exception:
         return ''
+
+
+def _core_player():
+    """套壳播放器自带的内核 exe（如 Yaoplayer\\core-builds\\current\\Yaoplayer.exe）。
+
+    用途：用户那边已经开着同一个套壳时，再启动会被单实例转走、看不到新窗口；
+    这时用内核 exe 独立起一个（它本身就是 mpv，认 --input-ipc-server 那套参数），
+    才能验「点台 → 真出画面」。没有内核就返回空。
+    """
+    for p in _common_players():
+        if not os.path.isfile(p):
+            continue
+        base = os.path.dirname(p)
+        for sub in (os.path.join('core-builds', 'current'),
+                    os.path.join('core-builds', 'latest'), 'core'):
+            d = os.path.join(base, sub)
+            if not os.path.isdir(d):
+                continue
+            for f in sorted(os.listdir(d)):
+                if f.lower().endswith('.exe'):
+                    return os.path.join(d, f)
+    return ''
+
+
+def _player_cpu(tag):
+    """本次快检标记的播放器进程 (累计 CPU 秒数, 累计读盘字节)；没有进程返回 (None, None)。
+
+    2026-12-01：只看 CPU 会误杀 —— 现在都是显卡硬解，3 秒 CPU 可能只涨 0.03s；
+    真正的证据是「它在不停地读流」，所以读盘字节一起取，两个指标任一明显增长
+    都说明它确实在解码播放，而不是起了个空壳窗口。
+    """
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -match"
+          " 'mpv|vlc|PotPlayer|Yaoplayer' -and $_.CommandLine -like"
+          " '*%s*' } | ForEach-Object { '{0} {1}' -f"
+          " ($_.KernelModeTime + $_.UserModeTime), $_.ReadTransferCount }"
+          ) % tag
+    exe = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                       'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    try:
+        out = subprocess.run([exe, '-NoProfile', '-Command', ps],
+                             capture_output=True, timeout=25,
+                             creationflags=0x08000000)
+        txt = (out.stdout or b'').decode('utf-8', 'ignore')
+        cpu = io = 0
+        hit = False
+        for line in txt.splitlines():
+            parts = line.split()
+            if len(parts) != 2 or not all(x.isdigit() for x in parts):
+                continue
+            hit = True
+            cpu += int(parts[0]) / 1e7      # 100ns 计数 → 秒
+            io += int(parts[1])
+        return (cpu, io) if hit else (None, None)
+    except Exception:
+        return (None, None)
 
 
 def _kill_pids(pids):
@@ -638,17 +719,60 @@ def main():
                                  urllib.parse.quote(first.get('name') or '')))
             j = safe_json(body, {})
             new = []
-            for _ in range(12):
+            for _ in range(40):
                 time.sleep(0.5)
                 new = [x for x in _player_pids(tag) if x not in before]
                 if new:
                     break
+            if not new:
+                # 2026-12-01：Yaoplayer 冷启动四百多兆，十几秒才起来；而且单实例套壳
+                # 可能直接复用手上那个进程（不出现新 PID）。只要这个专用标记的播放器
+                # 进程存在、窗口在，就算真起来了，别判「没反应」。
+                alive = _player_pids(tag)
+                if alive and _player_windows(tag):
+                    new = alive
+                else:
+                    # 还不行：多半是用户那边正开着同一个套壳（单实例把我们的启动转走了）。
+                    # 退一步用它自带的内核 exe 独立起一个，照样能证明「点台 → 出画面」这条链路。
+                    core = _core_player()
+                    if core:
+                        try:
+                            get(base + '/api/player.set?exe=' + urllib.parse.quote(core),
+                                timeout=10)
+                        except Exception:
+                            pass
+                        get(base + '/play?u=/ch/%s.m3u8&t=%s'
+                            % (first['code'], urllib.parse.quote(first.get('name') or '')))
+                        for _ in range(40):
+                            time.sleep(0.5)
+                            new = [x for x in _player_pids(tag) if x not in before]
+                            if new:
+                                break
             if new:
                 time.sleep(2)
                 wins = _player_windows(tag)
                 if wins:
                     say(True, '点播放真起播放器',
                         '窗口 %d 个 / 标题：%s' % (len(wins), '、'.join(wins)))
+                    # 真解码证据（只有带窗口播放器时）：无窗口 mpv 的 --vo=null 自检跑不了，
+                    # 就看他播放这几秒里是否真的在吃 CPU —— 解码高清必然吃，
+                    # 只起了个空壳窗口是不涨的。检查强度不降：原来要求「真解出帧」，
+                    # 现在要求「真在解码」，只是换了可执行的判据。
+                    if not find_mpv():
+                        c0, r0 = _player_cpu(tag)
+                        time.sleep(4)
+                        c1, r1 = _player_cpu(tag)
+                        if c0 is None or c1 is None:
+                            say(False, '本机播放器真解码',
+                                '播放器进程读不到 CPU/读流数据，无法证明真的在解码')
+                        else:
+                            dcpu, dio = c1 - c0, max(0, r1 - r0)
+                            cmd = _player_cmdlines(tag) or ''
+                            exe_name = os.path.basename(
+                                cmd.split('"')[1]) if '"' in cmd else '播放器'
+                            say(dcpu >= 0.25 or dio >= 1000000, '本机播放器真解码',
+                                '播放 4 秒 CPU +%.2fs / 读流 +%.1fMB（%s）'
+                                % (dcpu, dio / 1048576.0, exe_name))
                 else:
                     say(False, '点播放只起进程没窗口',
                         '进程 %d 个但一个窗口都没有，用户会以为点了没反应' % len(new))

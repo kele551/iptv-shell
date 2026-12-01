@@ -232,6 +232,23 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
 .dlg.on .box,.dlg.on .abox{transform:scale(1);opacity:1}
 /* 焦点可见：蓝环，带过渡不硬闪 */
 .tab:focus-visible,.cat:focus-visible,.row:focus-visible,.card:focus-visible,.agent:focus-visible,.btn:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+/* 播放器选择弹窗（2026-12-01：播放器由用户自己挑，不写死） */
+#plDlg{width:min(560px,92vw);border:1px solid var(--line);border-radius:var(--r-xl);padding:var(--sp-300);background:var(--bg-1);color:var(--ink);box-shadow:0 24px 64px rgba(0,0,0,.5)}
+#plDlg::backdrop{background:rgba(4,8,16,.6);backdrop-filter:blur(3px)}
+#plDlg h2{font-size:var(--fs-lg);line-height:var(--lh-lg);font-weight:600;margin:0}
+.plHead{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-200);margin-bottom:var(--sp-75)}
+.plLead{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-3);margin:0 0 var(--sp-200)}
+.plList{display:flex;flex-direction:column;gap:var(--sp-75);max-height:44vh;overflow:auto;margin-bottom:var(--sp-200)}
+.plRow{display:flex;align-items:center;gap:var(--sp-100);padding:var(--sp-100);border:1px solid var(--line);border-radius:var(--r-lg);cursor:pointer;background:var(--bg);transition:border-color var(--dur) var(--ease),background-color var(--dur) var(--ease)}
+.plRow:hover{border-color:var(--blue-deep);background:var(--bg-2)}
+.plRow.on{border-color:var(--blue);background:rgba(76,154,255,.08)}
+.plRow input{accent-color:var(--blue);flex:none;width:auto;height:auto;margin:0}
+.plRow .nm{font-size:var(--fs-sm);line-height:var(--lh-sm);display:flex;align-items:center;gap:var(--sp-75)}
+.plRow .tag{font-size:11px;line-height:16px;padding:0 6px;border-radius:var(--r-sm);background:rgba(76,154,255,.14);color:var(--blue)}
+.plRow .pa{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);word-break:break-all}
+.plRow.off{opacity:.55}
+.plActs{display:flex;gap:var(--sp-100);justify-content:flex-end;align-items:center}
+.plTip{font-size:var(--fs-xs);color:var(--ink-3);margin-right:auto}
 </style>
 </head><body>
 <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false">
@@ -246,6 +263,7 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
   <h1>__TITLE__ <i>· __SUB__</i></h1>
   <div class="badge" id="st">连接中…</div>
   <div class="badge" id="ver" style="color:#4fbd86">界面 --</div>
+  <div class="badge" id="plBtn" role="button" tabindex="0" style="cursor:pointer" title="选这台电脑用哪个播放器放">播放器</div>
   <div class="tabs"><div class="tab on" data-tab="live">直播</div><div class="tab" data-tab="vod">点播</div><div class="tab" data-tab="replay" id="tabReplay" style="display:none">回看</div></div>
   <div class="agent" id="agentBtn">接线路？复制给智能体的一句话</div>
 </header>
@@ -319,6 +337,21 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
       <span class="tip" role="status" id="tokWarnTip"></span>
     </span>
     <button type="button" class="btn ghost" id="tokWarnClose">我知道了</button>
+  </div>
+</dialog>
+<!-- 播放器选择：只用这台电脑上已经装好的，用户自己挑（2026-12-01 定） -->
+<dialog id="plDlg" aria-labelledby="plTitle">
+  <div class="plHead">
+    <h2 id="plTitle">用哪个播放器放</h2>
+    <span class="hint" id="plNow">当前：--</span>
+  </div>
+  <p class="plLead">只认这台电脑上已经装好的播放器；点台、换台都在同一个窗口里放。在上面选中一个，点「用这个」就生效，不用重启。</p>
+  <div class="plList" id="plList"><div class="hint">正在读…</div></div>
+  <div class="plActs">
+    <span class="plTip" id="plTip" role="status"></span>
+    <button type="button" class="btn" id="plSave">用这个</button>
+    <button type="button" class="btn ghost" id="plAuto">恢复自动挑</button>
+    <button type="button" class="btn ghost" id="plClose">关闭</button>
   </div>
 </dialog>
 <script>
@@ -912,7 +945,58 @@ $('aCopy').onclick=async()=>{
   toast(ok?'已复制，去粘给智能体':'没复制成，请手动全选（Ctrl+A）再 Ctrl+C');
 };
 loadTab();
-// 服务重启（我改了界面/代码）后，这个窗口自己刷新一次，不用手动按 F5
+/* ---------- 播放器由用户自己挑（2026-12-01 用户定：不要指定） ---------- */
+let plData=null, plPick='';
+function plRender(){
+  const box=$('plList'), cs=(plData&&plData.choices)||[], cur=(plData&&plData.current)||'';
+  $('plNow').textContent='当前：'+(cur?cur.split('\\').pop():'这台没找到播放器');
+  if(!cs.length){
+    box.innerHTML='<div class="hint">这台电脑上还没找到播放器。装一个（Yaoplayer / mpv / VLC / PotPlayer 任一）后关掉本页重新打开，它就会出现在这里。</div>';
+    return;
+  }
+  box.innerHTML=cs.map(c=>{
+    const on=plPick?c.path===plPick:c.path===cur;
+    return '<label class="plRow'+(on?' on':'')+(c.exists?'':' off')+'" data-path="'+esc(c.path)+'">'
+      +'<input type="radio" name="plPick" value="'+esc(c.path)+'"'+(on?' checked':'')+(c.exists?'':' disabled')+'>'
+      +'<span><span class="nm">'+esc(c.name)+(c.kind_label?' <span class="tag">'+esc(c.kind_label)+'</span>':'')
+      +(c.source==='chosen'?' <span class="tag">你选的</span>':'')+'</span>'
+      +'<span class="pa">'+esc(c.path)+(c.exists?'':' · 文件不在')+'</span></span></label>';
+  }).join('');
+}
+async function plOpen(){
+  const d=$('plDlg');
+  if(!d) return;
+  plPick=''; $('plTip').textContent='';
+  $('plList').innerHTML='<div class="hint">正在读…</div>';
+  d.showModal();
+  try{plData=await j('/api/player.json');}catch(e){$('plList').innerHTML='<div class="hint">读不到候选（外壳没在跑？）</div>';return;}
+  plRender();
+}
+async function plApply(exe){
+  $('plTip').textContent='正在保存…';
+  try{
+    const o=await j('/api/player.set?exe='+encodeURIComponent(exe));
+    $('plTip').textContent=o.msg||(o.ok?'已保存':'没保存上');
+    if(o.ok){plData=o;plPick='';plRender();}
+  }catch(e){$('plTip').textContent='保存失败（外壳没在跑？）';}
+}
+$('plBtn').onclick=plOpen;
+$('plBtn').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();plOpen();}};
+$('plClose').onclick=()=>$('plDlg').close();
+$('plList').onclick=e=>{
+  const row=e.target.closest('.plRow');
+  if(!row) return;
+  if(row.classList.contains('off')) return;
+  const p=row.dataset.path||'';
+  plPick=p;
+  [...$('plList').querySelectorAll('.plRow')].forEach(r=>r.classList.toggle('on',r.dataset.path===p));
+};
+$('plSave').onclick=()=>{
+  const pick=plPick||'';
+  if(!pick){$('plTip').textContent='先在上面点选一个播放器';return;}
+  plApply(pick);
+};
+$('plAuto').onclick=()=>plApply('');
 let bootId=null;
 (async()=>{try{const s=await j('/status');bootId=s.boot||null;
   if(s.boot_str) $('ver').textContent='界面 '+s.boot_str;}catch(e){}})();
