@@ -182,8 +182,8 @@ except Exception:                                  # noqa: BLE001
     def _rlog_summary(data_dir):                    # noqa: ARG001
         return ''
 
-# ── 可选错误上报（opt-in，2026-11-30）：脱敏后 POST 共享错误库，默认关闭 ──
-# 模块坏了 / 没配置 / 没开启都不影响放片（fail-open，全程 try/except）。
+# ── 错误上报（2026-12-01）：脱敏后 POST 共享错误库，默认开启、用户可一键关闭 ──
+# 模块坏了 / 用户关闭都不影响放片（fail-open，全程 try/except）。
 try:
     import 错误上报 as _report
 except Exception:                                  # noqa: BLE001
@@ -1121,7 +1121,7 @@ DIAG_WHAT = ('IPTV外壳：把频道整理成台表+节目单、点播做成海�
              '② 所有能播视频健康总览 /api/health（直播全量 + 点播抽样）；'
              '③ 流畅度采样只是 mpv 系的附加项（掉帧/帧率/缓冲），别的播放器没有这项，但不影响①②；'
              '④ 诊断报「可自修」时调 /api/autofix 重签地址+刷新节目单并自证（纯本地、不碰播放器配置）；'
-             '⑤ 错误上报默认关闭(opt-in)，开启后只发脱敏的错误类型/版本/线路到共享库，不发地址/路径/片名/IP。')
+             '⑤ 错误上报默认开启（只发脱敏的错误类型/版本/线路/天级时间到共享库，不发地址/路径/片名/IP），放 错误上报.local.json 设 启用=false 即可关闭。')
 
 
 def _play_fail_stats():
@@ -1645,11 +1645,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == '/api/report/test':
-                # 手动验证 opt-in 上报链路（仅本机排障用）：没开启直接说没开；开启则发一条测试行。
+                # 手动验证上报链路（仅本机排障用）：用户关了就说关了；否则发一条测试行。
                 # 只回报「开没开 / 成功没有」，不回显 key、URL、字段内容。
                 if not _report.enabled(BASE, CACHE_DIR):
                     self._json({'ok': False, '已开启': False,
-                                'msg': '错误上报未开启（opt-in 默认关闭）；在 错误上报.local.json 里设 启用=true'})
+                                'msg': '错误上报已被用户关闭；在 错误上报.local.json 里设 启用=true 开启'})
                     return
                 _report.report('上报链路测试', base=BASE, cache_dir=CACHE_DIR,
                                version=BUILD_ID, build_id=BUILD_ID,

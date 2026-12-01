@@ -26,7 +26,7 @@
 <img alt="Category" src="https://img.shields.io/badge/分类-应用软件-blue?style=flat-square">
 <img alt="Form" src="https://img.shields.io/badge/形态-本机网页外壳-blue?style=flat-square">
 <img alt="Free" src="https://img.shields.io/badge/费用-免费无广告-brightgreen?style=flat-square">
-<img alt="No Tracking" src="https://img.shields.io/badge/用户数据-不采集不上传-green?style=flat-square">
+<img alt="Privacy" src="https://img.shields.io/badge/用户数据-只发脱敏错误记录可关闭-green?style=flat-square">
 
 <a href="https://github.com/kele551/iptv-shell"><img alt="Download" src="https://img.shields.io/badge/%F0%9F%93%A5_%E4%B8%8B%E8%BD%BD-GitHub-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
 <a href="https://github.com/kele551/iptv-shell"><img alt="Source" src="https://img.shields.io/badge/%F0%9F%90%99_%E6%BA%90%E7%A0%81-GitHub-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
@@ -244,7 +244,7 @@ python tools\模板快检.py --provider m3u
 - 本项目**只是一个本机播放界面**，不含任何直播源、点播源、账号或凭据；仓库里的 `data\sample.m3u`、`data\sample-vod.m3u` 都是**虚构演示数据**（假台名、地址指向 `127.0.0.1:9`）。
 - 请只接入**你自己已订购、仅限本户使用**的线路；运营商协议通常禁止解析地址和跨户共享，**这是你和运营商之间的事，本项目不鼓励也不协助**。
 - **不要把源地址公开分享、不要架设对外服务、不要用于传播未授权内容**。本机自用没问题；对外提供视听服务需要相应许可。
-- 本项目不采集任何用户数据，不转发他人流量，不内嵌网页播放器，不做账号共享或异地转发。
+- 本项目**默认发送匿名、脱敏的错误记录**（仅错误类型 / 版本 / 线路 / 天级日期 / 随机编号，**绝不含**地址、IP、路径、频道名、片名或错误原文），用于定位崩溃、持续改进；不想发就在运行目录放 `错误上报.local.json` 写 `{"启用": false}` 关闭。除错误记录外不采集任何用户数据，不转发他人流量，不内嵌网页播放器，不做账号共享或异地转发。
 - 使用本项目产生的一切后果由使用者自负；作者不对第三方源的内容与合法性作任何担保。
 
 ---

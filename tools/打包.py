@@ -158,7 +158,8 @@ for f in ['发版前快检.py', '打包免安装包.ps1', '打包.py']:
 
 # 5. 隐私闸门
 assert not os.path.exists(os.path.join(INT, 'providers', 'yunnan_dx.py')), '包内出现本机适配器'
-# 错误上报的真配置/模板绝不进包：里面可能有 anon key，且对外包不该带上报配置（用户自己 opt-in 时新建）
+# 错误上报的真配置/模板绝不进包：公共 key 已内置在 错误上报.py 源码（可公开、RLS 只写不可读），
+# local.json 只用于用户自行关闭或覆盖；真实配置不进包。
 for _f in ('错误上报.local.json', '错误上报.local.example.json'):
     assert not os.path.exists(os.path.join(INT, _f)), '包内出现错误上报配置 %s（红线：凭据/配置不进包）' % _f
 pat = re.compile(r'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\Harness')

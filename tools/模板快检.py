@@ -507,9 +507,9 @@ def main():
         say(not _leak, '诊断脱敏自检',
             '对外源码无本机路径/私人邮箱' if not _leak else '泄漏：%s' % ','.join(_leak[:5]))
 
-        # ── 可选错误上报闸门（2026-11-30）：4 项硬检查，机器可判，靠行为不靠注释 ──
+        # ── 错误上报闸门（2026-12-01 改为默认开、用户可关）：4 项硬检查，机器可判 ──
         # ① 白名单脱敏：构造带 URL/IP/路径/token 的原文，_scrub 后一项都不能漏
-        # ② 默认关闭：无配置文件时 enabled=False 且 report 不发（返回 False）
+        # ② 默认开启 + 用户可关：无配置时 enabled=True；local.json 设 启用=false 时 enabled=False 且 report 不发
         # ③ 端点无凭据：白名单字段里没有 key/token；配置只接受 supabase.co 域
         # ④ 上报失败不影响播放：端点不可达时 report 吞异常返回 False（不抛）
         try:
@@ -522,10 +522,20 @@ def main():
                                     '10.0.0.7', 'a@b.com', 'abcdef1234567890') if m in _clean]
             say(not _leaked, '上报白名单脱敏',
                 'URL/IP/路径/token 全抹掉' if not _leaked else '泄漏：%s' % ','.join(_leaked))
-            # ② 默认关闭
+            # ② 默认开启 + 用户可关（只读 enabled，不真发数据）
             _nope = os.path.join(HERE, '__no_report_cfg__')
-            say((_rp.enabled(_nope, _nope) is False) and (_rp.report('x', base=_nope, cache_dir=_nope) is False),
-                '上报默认关闭(opt-in)', '无配置时不发任何请求')
+            _rp._cfg_loaded = False
+            _on_by_default = (_rp.enabled(_nope, _nope) is True)
+            _off_dir = tempfile.mkdtemp(prefix='iptv_rp_off_')
+            try:
+                json.dump({'启用': False}, open(os.path.join(_off_dir, '错误上报.local.json'),
+                                              'w', encoding='utf-8'))
+                _rp._cfg_loaded = False
+                _off_ok = (_rp.enabled(_off_dir, _off_dir) is False)
+            except Exception:
+                _off_ok = False
+            say(_on_by_default and _off_ok, '上报默认开启可关闭',
+                '无配置时默认开、local.json 设 启用=false 即关')
             # ③ 端点无凭据：字段白名单恰好是那 9 个，且不含任何 key/token
             _need = {'project', 'report_id', 'event', 'exc_type', 'stack_tail',
                      'version', 'build_id', 'provider', 'day'}
