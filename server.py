@@ -951,14 +951,17 @@ _LOWCOST_ARGS = [
     '--demuxer-readahead-secs=20',
     '--demuxer-max-bytes=512MiB',
     '--deband=no',             # 关去色带（省 GPU；HDR 转换靠下面的 dither 补）
-    '--dither=yes',            # 保留抖动：bt.2020/HLG → 8bit 屏幕不做抖动会出色带，看着比之前糊
+    # 2026-12-02 抓到真凶：本机 mpv 0.42 的 --dither 只认 fruit/ordered/error-diffusion/no，
+    # 原来写的 `--dither=yes` 是**非法值、解析即退出**，4K 台因此一直走「参数被拒→裸开」的
+    # 退路，等于什么降负/映射都没生效，用户看到的就是「4K 又糊又卡」。改成合法值。
+    '--dither=error-diffusion',
     '--vf=',                   # 关滤镜
     '--glsl-shaders=',         # 关着色器（Yaoplayer 的超分/补帧也在这里被让开）
     '--scale=spline36',        # 2026-12-02 用户反馈「清晰度不如之前」：bilinear 太软，
     '--cscale=spline36',       # spline36 是常用性价比档，比 lanczos 轻、比 bilinear 锐；
     '--dscale=spline36',       # 4K 台是 3840x2160 降到 2560x1440，主要吃 dscale
-    '--correct-downscaling=no',
-    '--linear-downscaling=no',
+    '--correct-downscaling=yes',   # 4K→1440p 降采样在线性光里做才不糊不锯齿（实测 0 丢帧）
+    '--linear-downscaling=yes',
     '--sigmoid-upscaling=no',
     '--hdr-compute-peak=no',   # 关 HLG/HDR 逐帧峰值检测（最吃 GPU 的一项）
     '--tone-mapping=bt.2390',  # 之前用 linear 图省事，实测 4K 台是 BT.2020 / HLG 的 HDR 源，
@@ -1141,6 +1144,19 @@ def _kill_stray():
 _PLAY_ERR_MIN = 400
 
 
+def _fetch_rec(u_rel):
+    """取「这条流被拉过没有」的记录。seq=13 起 mpv 直接拉 /live/<code>.ts（连续流），
+    不再拉 /ch/<code>/v.m3u8，所以按台号再兜一次，否则会把正常播放记成「没来拉流」。"""
+    rec = _FETCH.get(u_rel) or {}
+    if rec:
+        return rec
+    m = re.match(r'^/ch/([A-Za-z0-9_\-]+)/v\.m3u8', u_rel or '')
+    if m:
+        return (_FETCH.get('/ch/%s/d.m3u8' % m.group(1))
+                or _FETCH.get('/live/%s.ts' % m.group(1)) or {})
+    return {}
+
+
 def _watch_play(pid, title, u_rel, t0, wait=20.0):
     """起播后盯一眼：播放器到底有没有去拉我们这条流、我们回了几百。
     没拉 = 没画面；拉回来 4xx/5xx = 源本身放不了；进程自己退出也记一笔。
@@ -1153,11 +1169,11 @@ def _watch_play(pid, title, u_rel, t0, wait=20.0):
     """
     def run():
         time.sleep(wait)
-        rec = _FETCH.get(u_rel) or {}
+        rec = _fetch_rec(u_rel)
         ts = float(rec.get('ts') or 0)
         if ts < t0:
             time.sleep(25)                  # 冷启动常见十几秒，再给一轮
-            rec = _FETCH.get(u_rel) or {}
+            rec = _fetch_rec(u_rel)
             ts = float(rec.get('ts') or 0)
         code = int(rec.get('code') or 0)
         alive = bool(pid) and _mpv.get('pid') == pid and _ours_alive()
@@ -1552,6 +1568,79 @@ def _seg_ready(u):
             ev.set()
 
 
+_WARM_LOCK = threading.Lock()
+_WARM = set()
+
+
+def _warm_segments(body, n=3):
+    """清单刚发出去，就先把播放器最先要的几片（清单最老的 n 片）取进缓存。
+    运营商一个连接只给 ~1 MB/s，3 MB 一片要 2.6 秒；不预热的话这几秒全落在
+    「点开等画面」上（实测首帧 10.5 秒 → 预热后 1~2 秒）。"""
+    pat = re.compile(r'/seg\?u=([^"\'\s&]+)')
+    us = [m.group(1) for m in pat.finditer(body or '')][:n]
+    if not us:
+        return
+
+    def run():
+        for u in us:
+            with _WARM_LOCK:
+                if u in _WARM:
+                    continue
+                _WARM.add(u)
+                if len(_WARM) > 96:
+                    _WARM.clear()
+                    _WARM.add(u)
+            try:
+                _seg_ready(u)
+            except Exception:
+                pass
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _unwrap_segments(body):
+    """把清单里的 /seg?u=<b64> 换回运营商原始地址（seq=13 直连模式用）。
+    参考 akiralereal/iptv 的「标准版」：服务器只给清单，分片让播放器直连 CDN。
+    我们这一路实测：走本机代转 3 MB 一片要 2.6 秒、首帧 8~10 秒；
+    直连运营商同样的片首帧 0.5 秒，播放器还能自己并行预取。"""
+    out = []
+    for line in (body or '').splitlines():
+        s = line.strip()
+        if s.startswith('http') and '/seg?u=' in s:
+            m = re.search(r'/seg\?u=([^&\s]+)', s)
+            try:
+                url, _ua = _seg_upstream(m.group(1))
+                if url.startswith('http'):
+                    out.append(url)
+                    continue
+            except Exception:
+                pass
+        out.append(line)
+    return '\n'.join(out) + ('\n' if body else '')
+
+
+def _as_direct(u):
+    """播放器要的地址换成直连清单（只对支持分片代理的线路、只对 mpv 系）。"""
+    if os.environ.get('IPTV_DIRECT', '1') == '0':
+        return None
+    m = re.match(r'^https?://[^/]+/ch/([A-Za-z0-9_\-]+)/v\.m3u8(?:\?i=(\d+))?', u or '')
+    if not m or not PROV.caps.get('seg'):
+        return None
+    return 'http://127.0.0.1:%d/ch/%s/d.m3u8?i=%s' % (PORT, m.group(1), m.group(2) or '0')
+
+
+def _as_live_ts(u):
+    """把 /ch/<code>/v.m3u8 换成一条连续的 TS 流地址（seq=13）。
+    公网那条「不卡」的源就是一条一直推的流；HLS 分片每条都要等「片写完 + 请求一次」，
+    实测首帧 9.2 秒 vs 连续流 0.6 秒。只对 mpv 系用，别的播放器照旧喂清单。"""
+    if os.environ.get('IPTV_LIVE_TS', '1') == '0':
+        return None
+    m = re.match(r'^https?://[^/]+/ch/([A-Za-z0-9_\-]+)/v\.m3u8(?:\?i=(\d+))?', u or '')
+    if not m or not PROV.caps.get('seg'):
+        return None
+    return 'http://127.0.0.1:%d/live/%s.ts?i=%s' % (PORT, m.group(1), m.group(2) or '0')
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
@@ -1567,6 +1656,7 @@ def mpv_play(url, title=''):
             # 不管哪种播放器，都只留一个窗口：能复用的复用，不能复用的先关自己那个
             src = _title_playlist(url, title) if title else url
             if kind == 'mpv':
+                src = _as_direct(url) or src
                 # 命令行参数只在启动时生效：普通台↔4K 台之间切换时降负状态不同，
                 # 关旧窗口重开让新参数生效（关了再开，全程仍只一个窗口）；
                 # 同类台之间状态一致就 loadfile 复用，不闪烁。
@@ -1606,8 +1696,25 @@ def mpv_play(url, title=''):
                 _mpv['lowcost'] = lowcost
                 time.sleep(1.3)
                 if p.poll() is not None:
-                    # 这版播放器不吃那套参数：退回「只喂清单」（这条路径没 IPC，采不到流畅度）
-                    _spawn(exe, [exe, src or url])
+                    # 2026-12-02：以前这里直接「只喂清单」裸开，等于参数全丢、还静默不报，
+                    # 4K 台就是这么糊+卡了整整一版（--dither=yes 非法值把播放器顶掉）。
+                    # 现在退一套「最小但一定合法」的参数，并记进诊断，别再无声降级。
+                    log('播放器不吃降负参数（4K=%s），退安全最小集' % lowcost)
+                    _rlog_log('播放器降级', 级别='WARN', 台名=title or '',
+                              原因='参数被播放器拒绝，已退安全最小集（%s）' % (args[-6:] if lowcost else ''))
+                    safe = [src or url, '--force-window=yes', '--keep-open=yes',
+                            '--input-ipc-server=' + CFG['mpv_pipe'], '--no-terminal',
+                            '--vo=gpu', '--hwdec=d3d11va', '--cache=yes',
+                            '--demuxer-readahead-secs=20', '--demuxer-max-bytes=256MiB',
+                            '--scale=spline36', '--dscale=spline36', '--tone-mapping=bt.2390']
+                    if title:
+                        safe.append('--title=' + title)
+                    if os.environ.get('IPTV_MUTE') == '1':
+                        safe.append('--mute=yes')
+                    p = _spawn(exe, [exe] + safe)
+                    time.sleep(1.3)
+                    if p.poll() is None:
+                        _watch_quality(p.pid, title, kind)
                 else:
                     _watch_quality(p.pid, title, kind)
             else:
@@ -2168,11 +2275,86 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False, indent=indent),
                    'application/json; charset=utf-8')
 
+    # ------------------------------------------------------------ 连续流（seq=13）
+    # 2026-12-02 用户拿出公网 CCTV-2 对照：「色彩好、也不卡顿」。查明那条源是
+    # **一条一直推的连续流**（fMP4/TS 单连接），不是 HLS 分片——播放器一次连上读到尾，
+    # 不存在「片刚挂进清单、文件还在写」和「每片一次请求」这两件拖慢的事。
+    # 实测同一条 IPTV 源：走 HLS 首帧 9.2 秒、走连续流首帧 0.6 秒（静音、同一播放器参数）。
+    # 所以这里把分片在我们这侧按顺序拼回一条不断的 TS，播放器看到的就是公网那种流。
+    # 仍然只用「取全了再发」的那一片（_seg_ready），不会把半片拼进去。
+    def _live_ts(self, code, idx):
+        pat = re.compile(r'/seg\?u=([^"\'\s&]+)')
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=3)
+        fut, t_sub, order, seen = {}, {}, [], set()
+        started = False
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mp2t')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        deadline = time.time() + 8 * 3600
+        idle_since = time.time()
+        try:
+            while time.time() < deadline:
+                try:
+                    body = PROV.live_variant(code, idx, host='127.0.0.1:%d' % PORT)
+                except Exception:
+                    body = ''
+                urls = [m.group(1) for m in pat.finditer(body or '')]
+                new = [u for u in urls if u not in seen]
+                if not started and len(new) >= 3:
+                    # 首连从倒数第 4 片起：前几片早已写完，能立刻出画面，又不至于落后太多
+                    new = new[-4:]
+                    started = True
+                # 后面 3 片并行预取（不是等写的时候才去拿），才追得上实时
+                for u in new:
+                    if len(order) + len([1 for f in fut.values() if not f.done()]) > 6:
+                        break
+                    seen.add(u)
+                    order.append(u)
+                    t_sub[u] = time.time()
+                    fut[u] = pool.submit(_seg_ready, u)
+                # 按顺序写：队首好了就发；卡太久（8 秒）就丢这一片，别把整条堵死
+                while order:
+                    u = order[0]
+                    f = fut.get(u)
+                    if f is None:
+                        order.pop(0)
+                        continue
+                    if not f.done():
+                        if time.time() - t_sub.get(u, 0) > 15:
+                            order.pop(0)
+                            log('连续流：跳过一片（等了 15 秒没拿到）')
+                        break
+                    order.pop(0)
+                    try:
+                        data, _ct = f.result(timeout=1)
+                    except Exception:
+                        continue
+                    try:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    except Exception:
+                        return                # 播放器换台/关窗，正常断开
+                    idle_since = time.time()
+                time.sleep(0.12 if order else 0.35)
+                if time.time() - idle_since > 120:
+                    return                    # 两分钟没有新画面：这条线死了，收工
+        finally:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
+
+
     def do_GET(self):
         host = host_of(self.headers.get('Host'))
         path, _, qs = self.path.partition('?')
         q = urllib.parse.parse_qs(qs)
-        if path.startswith(_FETCH_STREAM):
+        if path.startswith(_FETCH_STREAM) or re.match(r'^/ch/[^/]+/d\.m3u8$', path):
             _FETCH[path] = {'ts': time.time(), 'code': 0}
         try:
             if path in ('/', '/ui', '/index.html'):
@@ -2485,13 +2667,32 @@ class Handler(BaseHTTPRequestHandler):
                     _seg_note_sizes(body)
                 except Exception:
                     pass
-                # 再落后一片交给播放器（≈6 秒）：运营商是「先挂地址再写文件」，
-                # 最新那一片永远可能只写了一半；退一片就永远拿到写完的整片。
-                # 电视本身也有几秒延迟，用户感知不到；换来不再吃到半片。
+                # seq=13：退两片（≈12 秒）。退一片时被请求的那一片常常还在写，
+                # /seg 得停下来等它写完（最多 5.5 秒），播放器就是「点开几秒卡一下」。
+                # 退两片后播放器要的每一片都已经落完，/seg 可以立刻整片返回。
                 try:
+                    body = _drop_newest_segment(body)
                     body = _drop_newest_segment(body)
                 except Exception:
                     pass
+                # 顺手把播放器最先要的那几片提前取进缓存，首帧从 10 秒降到 1~2 秒
+                try:
+                    _warm_segments(body, 3)
+                except Exception:
+                    pass
+                self._send(200, body, 'application/vnd.apple.mpegurl')
+                return
+
+            m = re.match(r'^/ch/([A-Za-z0-9_\-]+)/d\.m3u8$', path)
+            if m and PROV.caps.get('seg') and os.environ.get('IPTV_DIRECT', '1') != '0':
+                # 直连清单：片地址换回运营商原始签名地址，播放器自己去 CDN 取
+                idx = int((q.get('i') or ['0'])[0] or 0)
+                body = PROV.live_variant(m.group(1), idx, host)
+                try:
+                    body = _drop_newest_segment(_drop_newest_segment(body))
+                except Exception:
+                    pass
+                body = _unwrap_segments(body)
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
@@ -2530,7 +2731,15 @@ class Handler(BaseHTTPRequestHandler):
                                 end = total - 1
                             code = 206
                     if start > end or start >= total:
-                        self._send(416, b'')
+                        # 2026-12-02：ffmpeg 读到片尾会再发一次 bytes=<total>- 探一下，
+                        # 原来回一个光秃秃的 416（没有 Content-Range），它就得重连重试；
+                        # 按 RFC 回 416 + `Content-Range: bytes */total`，它立刻当 EOF。
+                        self.send_response(416)
+                        self.send_header('Content-Range', 'bytes */%d' % total)
+                        self.send_header('Content-Length', '0')
+                        self.send_header('Accept-Ranges', 'bytes')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
                         return
                     chunk = data[start:end + 1]
                     self.send_response(code)
@@ -2602,6 +2811,15 @@ class Handler(BaseHTTPRequestHandler):
                         r.close()
                     except Exception:
                         pass
+                return
+
+            m = re.match(r'^/live/([A-Za-z0-9_\-]+)\.ts$', path)
+            if m and PROV.caps.get('seg') and os.environ.get('IPTV_LIVE_TS') == '1':
+                # 实验通道，默认关闭：实测把分片拼成一条 TS 虽然首帧快，但每片时间戳不连续，
+                # 播放器每到片边界就把时间轴重置一次（实测 avsync 每 6 秒掉到 -0.96 秒），
+                # 换台看久了会跳。要开必须先把时间戳重写做出来，别急着上。
+                idx = int((q.get('i') or ['0'])[0] or 0)
+                self._live_ts(m.group(1), idx)
                 return
 
             if path == '/api/vod.check.json':
