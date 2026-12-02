@@ -1292,7 +1292,8 @@ def _seg_stream_generic(u):
     只借 provider 的 _svc() 拿「解码函数 + UA」，剩下由外壳自己 urlopen 边下边发。
     返回 (状态码, 头字典, 可 read 的对象)；任何环节不满足就抛异常，由调用方退回整段取。
     """
-    f = getattr(PROV, '_svc', None)
+    mod = getattr(PROV, 'mod', None) or PROV
+    f = getattr(mod, '_svc', None)
     if not callable(f):
         raise RuntimeError('线路没暴露 _svc')
     s = f()
@@ -2233,7 +2234,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 首字节要等 1.07 秒（= 整段耗时），播放器只要慢半拍就一顿；
                 # 4K 分片近 30 MB 更明显。改为边下边发（首字节 0.1 秒级），
                 # provider 没实现 seg_stream 的线路自动退回老路径，不影响兼容。
-                fs = getattr(PROV, 'seg_stream', None)
+                fs = getattr(getattr(PROV, 'mod', None) or PROV, 'seg_stream', None)
                 r = None
                 if callable(fs):
                     try:
