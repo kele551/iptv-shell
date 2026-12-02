@@ -88,13 +88,25 @@ BUILD_ID = _build_id()
 
 
 def _patch_seq():
-    """当前生效的热更补丁序号（没有就是 0）。热更通道装不上时也只回 0，不抛错。"""
-    try:
-        p = os.path.join(BASE, '.hotpatch-shell', 'current.json')
-        with open(p, encoding='utf-8') as f:
-            return int(json.load(f).get('seq') or 0)
-    except Exception:                              # noqa: BLE001
-        return 0
+    """当前生效的热更补丁序号（没有就是 0）。热更通道装不上时也只回 0，不抛错。
+
+    补丁落在用户可写目录（%LOCALAPPDATA%\\IPTV外壳\\patch），安装目录只作兜底。
+    """
+    cands = []
+    pd = (os.environ.get('IPTV_PATCH_DIR') or '').strip()
+    if not pd:
+        _la = os.environ.get('LOCALAPPDATA') or os.path.join(
+            os.path.expanduser('~'), 'AppData', 'Local')
+        pd = os.path.join(_la, 'IPTV外壳', 'patch')
+    cands.append(os.path.join(pd, '.hotpatch-shell', 'current.json'))
+    cands.append(os.path.join(BASE, '.hotpatch-shell', 'current.json'))
+    for p in cands:
+        try:
+            with open(p, encoding='utf-8') as f:
+                return int(json.load(f).get('seq') or 0)
+        except Exception:                          # noqa: BLE001
+            continue
+    return 0
 
 
 # 站内小图标（32x32），省得浏览器每次白拿一个 404
@@ -1665,6 +1677,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/meta':
                 self._json({'provider': PROV.name, 'title': PROV.title, 'sub': PROV.sub,
                             'caps': PROV.caps, 'desc': PROV.desc, 'port': PORT,
+                            'version': BUILD_ID, 'patchSeq': _patch_seq(),
                             'contract': '见 智能体接入指南.md'}, indent=2)
                 return
 

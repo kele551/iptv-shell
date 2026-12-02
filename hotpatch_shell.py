@@ -43,14 +43,28 @@ _HEALTH_TIMEOUT_S = 40
 APP_VERSION = ""      # 由 server.py 注入 build.txt 里的版本，用于 min_launcher 判定
 
 
+def _patch_dir() -> Path:
+    """补丁落到用户可写目录，跟安装位置无关。
+
+    装在 Program Files 的程序目录普通用户写不进去，补丁会永远装不上；
+    所以补丁文件、状态、日志统一放 %LOCALAPPDATA%\\IPTV外壳\\patch，
+    launch.py 加载时优先读这里的 server.py。可用 IPTV_PATCH_DIR 覆盖（自测用）。
+    """
+    env = (os.environ.get("IPTV_PATCH_DIR") or "").strip()
+    if env:
+        p = Path(env)
+    else:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        p = Path(base) / "IPTV外壳" / "patch"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return p
+
+
 def _app_dir() -> Path:
-    """补丁落在 server.py 所在目录：launch.py 先解析 BASE 再加载本模块。"""
-    env = (os.environ.get("IPTV_BASE") or "").strip()
-    if env and os.path.isdir(env):
-        return Path(env).resolve()
-    if getattr(sys, "frozen", False):
-        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)).resolve()
-    return Path(__file__).resolve().parent
+    return _patch_dir()
 
 
 def _state_dir() -> Path:

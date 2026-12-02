@@ -36,3 +36,6 @@ repo/
 .hotpatch-shell/
 hotpatch-shell.log
 hotpatch-shell.log.1
+
+.升级前-*/
+*.升级前

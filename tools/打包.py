@@ -121,6 +121,13 @@ cfg_in_pkg = os.path.join(PKG, 'config.json')
 if os.path.exists(cfg_in_pkg):
     os.remove(cfg_in_pkg)
 shutil.copy2(os.path.join(ROOT, 'assets', 'icon.ico'), os.path.join(PKG, 'IPTV外壳.ico'))
+# 一键升级：脚本随包放在 exe 同级，用户以后双击「升级.bat」就能自己升（不覆盖 config.json）
+for _n in ('升级.bat', 'upgrade.ps1'):
+    _sp = os.path.join(ROOT, _n)
+    if os.path.exists(_sp):
+        shutil.copy2(_sp, os.path.join(PKG, _n))
+assert os.path.exists(os.path.join(PKG, '升级.bat')), '包内缺 升级.bat'
+assert os.path.exists(os.path.join(PKG, 'upgrade.ps1')), '包内缺 upgrade.ps1'
 
 # 3. 包内断言（新诊断口必须进包）
 srv = open(os.path.join(INT, 'server.py'), encoding='utf-8').read()
@@ -202,6 +209,9 @@ with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
             z.write(full, 'IPTV-Shell/' + rel)
     z.write(os.path.join(ROOT, 'builds', 'exe', '使用说明.txt'), '使用说明.txt')
     z.write(os.path.join(ROOT, 'builds', 'exe', 'IPTV外壳.cmd'), 'IPTV外壳.cmd')
+    # 一键升级脚本放在压缩包根目录，解压后一眼能看到（脚本会自己找同级的 IPTV-Shell 目录）
+    z.write(os.path.join(ROOT, '升级.bat'), '升级.bat')
+    z.write(os.path.join(ROOT, 'upgrade.ps1'), 'upgrade.ps1')
 zdocs = os.path.join(ROOT, 'docs', 'download', 'iptv-shell-Windows.zip')
 shutil.copy2(zp, zdocs)
 log('zip 字节 =', os.path.getsize(zp))

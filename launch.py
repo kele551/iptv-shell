@@ -228,10 +228,32 @@ def _ensure_temp():
     return os.environ.get('TEMP')
 
 
+def _patch_dir():
+    """热更补丁落地的用户可写目录（与安装位置无关，Program Files 也收得到）"""
+    env = (os.environ.get('IPTV_PATCH_DIR') or '').strip()
+    if env:
+        return env
+    base = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), 'AppData', 'Local')
+    return os.path.join(base, 'IPTV外壳', 'patch')
+
+
 def _load_server():
-    path = os.path.join(BASE, 'server.py')
-    if not os.path.isfile(path):
-        raise SystemExit('找不到 server.py：%s' % path)
+    """加载顺序：用户补丁目录 → BASE(安装目录/_internal) → 包内。"""
+    cands = [os.path.join(_patch_dir(), 'server.py'),
+             os.path.join(BASE, 'server.py')]
+    mei = getattr(sys, '_MEIPASS', '')
+    if mei:
+        cands.append(os.path.join(mei, 'server.py'))
+    path = ''
+    for c in cands:
+        if c and os.path.isfile(c):
+            path = c
+            break
+    if not path:
+        raise SystemExit('找不到 server.py：%s' % cands[1])
+    d = os.path.dirname(os.path.abspath(path))
+    if d not in sys.path:
+        sys.path.insert(0, d)
     spec = importlib.util.spec_from_file_location('iptv_shell_server', path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules['iptv_shell_server'] = mod

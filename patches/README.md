@@ -7,8 +7,10 @@
 
 - `launch.py` 在加载 server.py 前 `boot()`；`server.py` 起服务后 `start_watchdog(端口, '/api/diag')`。
 - 补丁源顺序：raw.githubusercontent.com → GitHub Pages → jsDelivr；自测可用环境变量 `IPTV_PATCH_BASE` 顶掉。
-- 状态在 server.py 同目录（即 `_internal/`）：`.hotpatch-shell/`、`hotpatch-shell.log`；`/api/diag` 的 `patchSeq` 是当前生效序号。
-- 没权限写 `_internal`（装在 `Program Files` 且非管理员）时静默跳过，照常能用。
+- 补丁文件、状态、日志都在**用户可写目录**：`%LOCALAPPDATA%\IPTV外壳\patch\`（`.hotpatch-shell/`、`hotpatch-shell.log`）。
+  这样装在 `Program Files` 也不需要管理员，安装位置不影响热更；自测可用环境变量 `IPTV_PATCH_DIR` 换位置。
+- `launch.py` 加载顺序：用户补丁目录 → 安装目录(`_internal`) → 包内，所以补丁永远优先于包里的旧文件。
+- `/api/diag` 的 `patchSeq` 是当前生效序号。
 
 ## 出一份补丁
 

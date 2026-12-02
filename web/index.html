@@ -1056,5 +1056,10 @@ setInterval(async()=>{
     LB.addEventListener('click',function(){ki=-1;rows().forEach(function(r){r.classList.remove('kbd');});},true);
   }
 })();
-</script></body></html>
+</script>
+<div id="verBadge" style="position:fixed;right:10px;bottom:8px;font-size:12px;color:#8a8f98;background:rgba(0,0,0,.35);padding:2px 8px;border-radius:10px;z-index:9999;pointer-events:none"></div>
+<script>
+(function(){try{fetch('/api/meta').then(function(r){return r.json()}).then(function(d){var b=document.getElementById('verBadge');if(!b)return;b.textContent=(d.version||'')+(d.patchSeq?(' · 补丁 #'+d.patchSeq):'');}).catch(function(){});}catch(e){}})();
+</script>
+</body></html>
 
