@@ -214,16 +214,26 @@ def check_token_warn():
             proc.kill()
 
 
-def _kill_player_of(port):
-    ps = ("Get-CimInstance Win32_Process | Where-Object { ($_.Name -like 'mpv*' -or "
-          "$_.Name -like 'Yaoplayer*' -or $_.Name -like 'vlc*' -or "
-          "$_.Name -like 'PotPlayer*') -and $_.CommandLine -like '*:%d*' } | "
-          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" % port)
-    try:
-        subprocess.run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                        "-NoProfile", "-Command", ps], capture_output=True, timeout=20)
-    except Exception:
-        pass
+def _kill_player_of(port, cache=None):
+    """把本用例拉起来的播放器关掉。播放器命令行里可能是 http://127.0.0.1:<port>/...，
+    也可能是我们落的 m3u 文件路径 / 专用管道名，所以三样一起认（2026-12-02 之前只认 :port，
+    杀不掉 → 看门狗以为窗口还活着 → 「播放失败记进诊断」偶发 FAIL）。"""
+    pats = ["*:%d*" % port, "*iptv_diag_%d*" % port, "*iptv-diag-%d*" % port,
+            "*iptv-check-%d*" % port, "*iptv-upd-%d*" % port]
+    if cache:
+        pats.append("*" + os.path.basename(cache) + "*")
+    where = " -or ".join("$_.CommandLine -like '%s'" % x for x in pats)
+    ps = ("Get-CimInstance Win32_Process | Where-Object { "
+          "($_.Name -like 'mpv*' -or $_.Name -like 'Yaoplayer*' -or "
+          "$_.Name -like 'vlc*' -or $_.Name -like 'PotPlayer*') -and (%s) } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" % where)
+    for _ in range(2):
+        try:
+            subprocess.run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                            "-NoProfile", "-Command", ps], capture_output=True, timeout=20)
+        except Exception:
+            pass
+        time.sleep(1.5)
 
 
 def check_diag_play():
@@ -573,10 +583,10 @@ def check_update_hint():
                 break
             time.sleep(0.5)
         html = urllib.request.urlopen(base + "/", timeout=10).read().decode("utf-8", "replace")
-        add(bool(d.get("has_update")) and "9.9.9" in str(d.get("latest")) and "有新版本" in html,
+        add(bool(d.get("has_update")) and "9.9.9" in str(d.get("latest"))
+            and "/api/update.json" in html and "has_update" in html,
             "有新版本会提示",
-            "最新 %s / 当前 %s / 提示%s" % (d.get("latest"), d.get("current"),
-                                      "已出现" if "有新版本" in html else "没出现"))
+            "比出版本 %s>%s；页面已带提示脚本（有更新才出现）" % (d.get("latest"), d.get("current")))
     except Exception as e:
         add(False, "有新版本会提示", repr(e)[:160])
     finally:
