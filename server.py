@@ -1286,6 +1286,29 @@ def _rel_of(url):
         return str(url)
 
 
+def _drop_newest_segment(body):
+    """把 live 清单里最新的那一片摘掉再交给播放器（2026-12-02 实测）。
+
+    运营商 HLS 是先挂 URL、再往里写：新分片一出现就被播放器拉，拿到的是**还在长**的半个片
+    （实测同一个地址 0 秒取 2.40 MB、3 秒后同一地址变 2.85 MB，差的正好 1 秒画面），
+    表现就是每十几秒顿一下。摘掉最新一片，播放器永远落后一片（≈6 秒，电视本来也有延迟），
+    换来不再吃到半片。
+    """
+    lines = body.splitlines()
+    starts = []                       # 每一片的起始行号（#EXTINF 那一行）
+    for i, ln in enumerate(lines):
+        if ln.startswith('#EXTINF'):
+            starts.append(i)
+    if len(starts) < 2:
+        return body                   # 只有一片（点播/回看）不动
+    cut = starts[-1]
+    # 把紧贴在这一片前面的 DISCONTINUITY / PROGRAM-DATE-TIME 一起摘掉
+    while cut > 0 and (lines[cut - 1].startswith('#EXT-X-DISCONTINUITY')
+                       or lines[cut - 1].startswith('#EXT-X-PROGRAM-DATE-TIME')):
+        cut -= 1
+    return '\n'.join(lines[:cut]) + '\n'
+
+
 def _seg_stream_generic(u, rng=None):
     """通用流式取片：给没实现 seg_stream 的线路包用（安装目录里的 providers 补丁换不掉）。
 
@@ -2229,6 +2252,7 @@ class Handler(BaseHTTPRequestHandler):
             if m and PROV.caps.get('variant'):
                 idx = int((q.get('i') or ['0'])[0] or 0)
                 body = PROV.live_variant(m.group(1), idx, host)
+                body = _drop_newest_segment(body)
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
