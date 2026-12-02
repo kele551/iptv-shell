@@ -943,8 +943,12 @@ _LOWCOST_ARGS = [
     '--profile=fast',          # 最轻的渲染组：缩放/抖动全降级（换来不卡）
     '--vo=gpu',                # 传统渲染器，本机核显上比 gpu-next 明显稳
     '--hwdec=d3d11va',         # 纯硬解，不走 *-copy
-    '--video-sync=desync',     # 4K50 关键：audio 同步会反复丢帧（实测同一台 0/11/24/31/56/94 帧），
-                               # desync 实测 0/0/2/4，稳定不丢；只用于 4K 降负，非 4K 不动
+    '--video-sync=audio',      # 2026-12-02 用户报「4K 口型对不上」：desync 是音视频各跑各的时钟，
+                               # 实测 25 秒音画偏差从 0.005 秒漂到 1.989 秒，越看越不对。
+                               # 改回按音频时钟（音画严格对齐），画面跟不上时由播放器丢帧，不再漂移。
+    '--cache=yes',             # 4K 分片 28 MB 一片，缓冲给足，别在网络抖一下时也去丢帧
+    '--demuxer-readahead-secs=20',
+    '--demuxer-max-bytes=512MiB',
     '--deband=no',             # 关去色带
     '--dither=no',             # 关抖动
     '--vf=',                   # 关滤镜
