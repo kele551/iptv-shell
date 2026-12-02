@@ -20,13 +20,28 @@ New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 $zip = Join-Path $tmp 'new.zip'
 
 Write-Host "1/5 下载最新免安装包……"
-try {
-  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  if ($LocalZip -and (Test-Path $LocalZip)) { Copy-Item $LocalZip $zip -Force } else { Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 300 }
-} catch {
-  Write-Host "下载失败（网络不通或 GitHub 打不开）：$($_.Exception.Message)"
-  if (-not $NoPause) { Read-Host "按回车退出" }; exit 1
+$urls = @(
+  'https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip',
+  'https://kele551.github.io/iptv-shell/download/iptv-shell-Windows.zip',
+  'https://cdn.jsdelivr.net/gh/kele551/iptv-shell@main/docs/download/iptv-shell-Windows.zip'
+)
+$ok = $false
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if ($LocalZip -and (Test-Path $LocalZip)) {
+  Copy-Item $LocalZip $zip -Force; $ok = $true
+} else {
+  foreach ($u in $urls) {
+    try {
+      Write-Host ("    试 " + $u)
+      if (Test-Path $zip) { Remove-Item $zip -Force }
+      Invoke-WebRequest -Uri $u -OutFile $zip -UseBasicParsing -TimeoutSec 300
+      if ((Get-Item $zip).Length -gt 5MB) { $ok = $true; break }
+    } catch {
+      Write-Host ("    这个源不通：" + $_.Exception.Message)
+    }
+  }
 }
+if (-not $ok) { Write-Host "下载失败：三个下载源都不通，检查网络后再试"; if (-not $NoPause) { Read-Host "按回车退出" }; exit 1 }
 Write-Host ("    已下载 {0:N1} MB" -f ((Get-Item $zip).Length / 1MB))
 
 Write-Host "2/5 解压……"
