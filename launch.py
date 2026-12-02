@@ -371,6 +371,20 @@ def _ensure_desktop_shortcut():
 
 def main():
     _ensure_temp()
+
+    # 热更通道：必须在加载 server.py 之前 boot —— 装过的补丁在这里换文件，
+    # 补丁第一次启动先放行，连续两次起不来自动回滚。模块不在就跳过，不影响启动。
+    try:
+        if BASE not in sys.path:
+            sys.path.insert(0, BASE)
+        import hotpatch_shell
+        hotpatch_shell.boot()
+    except Exception as _e:
+        try:
+            print('热更通道没起来（不影响使用）：%r' % (_e,), flush=True)
+        except Exception:
+            pass
+
     argv = sys.argv[1:]
 
     # tools/模板快检.py 在 exe 里会用「本 exe + server.py + 参数」再起一个服务，

@@ -1,0 +1,9 @@
+{
+  "app": "shell",
+  "created": "2026-12-02 15:32:53",
+  "files": {
+    "server.py": "5029db602ade92fcb7348723fb162fccaf371320d5710d70e2058e0e4a310289"
+  },
+  "min_launcher": "1.1.14",
+  "seq": 1
+}

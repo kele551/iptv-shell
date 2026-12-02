@@ -31,3 +31,8 @@ repo/
 远端开关.json
 运行标记-*.json
 崩溃转储.txt
+
+# 2026-12-02 热更通道运行期产物
+.hotpatch-shell/
+hotpatch-shell.log
+hotpatch-shell.log.1

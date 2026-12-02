@@ -13,6 +13,9 @@ $args = @(
   "--add-data","$root\tools;tools",
   "--add-data","$root\data;data",
   "--add-data","$root\server.py;.",
+  # 2026-12-02 热更通道：启动器与主程序运行时动态 import，作为数据文件随包落地
+  "--add-data","$root\hotpatch_shell.py;.",
+  "--add-data","$root\_ed25519.py;.",
   # 2026-12-01 错误上报 v2：server.py 从 _internal 里 import 这个模块，
   # 必须随包落地（否则 frozen 下 import 失败、静默走 stub，发了等于没发）
   "--add-data","$root\错误上报.py;.",

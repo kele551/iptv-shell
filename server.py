@@ -86,6 +86,17 @@ def _build_id():
 
 BUILD_ID = _build_id()
 
+
+def _patch_seq():
+    """当前生效的热更补丁序号（没有就是 0）。热更通道装不上时也只回 0，不抛错。"""
+    try:
+        p = os.path.join(BASE, '.hotpatch-shell', 'current.json')
+        with open(p, encoding='utf-8') as f:
+            return int(json.load(f).get('seq') or 0)
+    except Exception:                              # noqa: BLE001
+        return 0
+
+
 # 站内小图标（32x32），省得浏览器每次白拿一个 404
 FAVICON_PNG = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAHdklEQVR4nIVXfYxcVRX/3fs+Z2Z3'
@@ -1705,6 +1716,7 @@ class Handler(BaseHTTPRequestHandler):
                     tail = []
                 d = build_diag()                    # 先说「我干什么 + 各环节好不好」，再给原始报错
                 d['provider'] = PROV.name
+                d['patchSeq'] = _patch_seq()        # 热更补丁序号（0 = 没装过补丁）
                 d['errors'] = errors
                 d['tail'] = tail
                 # 错误上报状态（opt-in）：只显示开没开 + 上次结果，绝不暴露 key/URL
@@ -2041,6 +2053,15 @@ def main():
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
     log('外壳已启动：版本=%s  线路=%s  端口=%d  频道=%d  点播=%s'
         % (BUILD_ID, PROV.name, PORT, len(_cache['ch']), '有' if PROV.caps.get('vod') else '无'))
+    # 热更通道：端口起来后自证 + 定时查补丁。通道坏了只少热更，绝不影响放片。
+    try:
+        if BASE not in sys.path:
+            sys.path.insert(0, BASE)
+        import hotpatch_shell as _hp
+        _hp.set_app_version(BUILD_ID)
+        _hp.start_watchdog(PORT, '/api/diag')
+    except Exception as _e:                        # noqa: BLE001
+        log('热更通道没起来（不影响播放）: %r' % (_e,))
     print('本机  http://127.0.0.1:%d/' % PORT)
     print('局域网 http://%s:%d/' % (lan_ip(), PORT))
     try:

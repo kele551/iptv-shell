@@ -62,6 +62,9 @@ args = [
     '--add-data', ROOT + r'\tools;tools',
     '--add-data', ROOT + r'\data;data',
     '--add-data', os.path.join(ROOT, 'server.py') + ';.',
+    # 2026-12-02 热更通道：launch.py / server.py 运行时动态 import，作为数据文件随包落地
+    '--add-data', os.path.join(ROOT, 'hotpatch_shell.py') + ';.',
+    '--add-data', os.path.join(ROOT, '_ed25519.py') + ';.',
     '--add-data', os.path.join(ROOT, '运行日志.py') + ';.',
     '--add-data', os.path.join(ROOT, '错误上报.py') + ';.',
     '--add-data', os.path.join(ROOT, 'README.md') + ';.',
@@ -132,6 +135,12 @@ web = open(os.path.join(INT, 'web', 'index.html'), encoding='utf-8').read()
 assert '这片源放不了' not in web, '包内界面仍有预标注'
 fwd = open(os.path.join(INT, 'providers', '转发示例.py'), encoding='utf-8').read()
 assert 'copyrightDRM' in fwd and 'def vod_check' in fwd, '包内 provider 缺 DRM/编码识别'
+# 2026-12-02 热更通道：模块与验签实现必须进包，主程序与启动器必须接上
+for _f in ('hotpatch_shell.py', '_ed25519.py'):
+    assert os.path.exists(os.path.join(INT, _f)), '包内缺 %s（热更通道不完整）' % _f
+assert 'hotpatch_shell' in srv and 'patchSeq' in srv, '包内 server.py 没接热更通道 / 没有 patchSeq'
+_launch = open(os.path.join(ROOT, 'launch.py'), encoding='utf-8').read()
+assert 'hotpatch_shell.boot()' in _launch, 'launch.py 没在加载 server 前 boot 热更通道'
 # hidden-import 验证：concurrent.futures 被 PyInstaller 编进 exe 内嵌 PYZ（不是独立目录）
 from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
 import tempfile
