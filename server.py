@@ -570,6 +570,16 @@ def render_index(host):
               'box-shadow:0 2px 8px rgba(0,0,0,.25)";document.body.appendChild(a);})'
               '.catch(function(){});})();</script>')
     html = html.replace('</body>', banner + '</body>', 1)
+    # 2026-12-02 系统播放器的显示名：界面里存的路径是 __system__（虚拟项），
+    # 页面上要显示中文。用注入脚本改，不依赖 index.html 一起热更（补丁只带 server.py 也生效）。
+    plfix = ('<script>(function(){var L="系统播放器（Windows 自带）";'
+             'function fix(){var els=document.querySelectorAll(".pa,#plNow");'
+             'for(var i=0;i<els.length;i++){var e=els[i];'
+             'if(e.textContent&&e.textContent.indexOf("__system__")>=0){'
+             'e.textContent=e.textContent.replace(/__system__/g,L);}}}'
+             'fix();new MutationObserver(fix).observe(document.body,{childList:true,subtree:true});'
+             '})();</script>')
+    html = html.replace('</body>', plfix + '</body>', 1)
     # 「直播 / 点播」两个页签永远都在：没有点播数据的线路进去显示空态提示，不留死角也不藏页签
     return html.replace('__TITLE__', PROV.title).replace('__SUB__', PROV.sub)
 
@@ -675,6 +685,8 @@ def build_vod_m3u(host, cat=None):
 # ---------------------------------------------------------------- 播放器（一律用本机已装的）
 
 def _player_kind(exe):
+    if (exe or '').strip() == SYSTEM_PLAYER:
+        return 'system'
     n = os.path.basename(exe or '').lower()
     # Yaoplayer / mpv-Atmos 都是 MPV 套壳，实测吃 --input-ipc-server / --force-window /
     # --keep-open，所以一起当 mpv 处理：同一个窗口靠管道换台，绝不连开两个。
@@ -691,6 +703,8 @@ def player_path():
     """按顺序找一个本机播放器：用户在界面里选的那一个 → config 写的 → PATH → 常见安装位置。
     mpv / Yaoplayer / VLC / PotPlayer 都认，找不到就返回 None（绝不内嵌网页播放）。"""
     chosen = (CFG.get('player_exe') or '').strip()
+    if chosen == SYSTEM_PLAYER:
+        return SYSTEM_PLAYER
     if chosen and os.path.isfile(chosen):
         return chosen
     cands = list(CFG.get('mpv') or [])
@@ -712,6 +726,16 @@ def mpv_path():
 # ---- 2026-12-01 用户定：播放器由用户自己选，界面里挑，不写死 ---------------------------------
 _KIND_LABEL = {'mpv': 'mpv 系（含 Yaoplayer / mpv-Atmos）', 'vlc': 'VLC',
                'pot': 'PotPlayer', 'other': '其它播放器'}
+# 2026-12-02 用户「用系统播放器放很顺，但选择里没有」：加一个不动文件关联的虚拟项。
+# 它不是某个 exe，交给 Windows 默认程序打开（电影和电视 / Media Player / 用户自己设的默认）。
+SYSTEM_PLAYER = '__system__'
+SYSTEM_PLAYER_LABEL = '系统播放器（Windows 自带）'
+
+def _player_label(exe):
+    if (exe or '').strip() == SYSTEM_PLAYER:
+        return SYSTEM_PLAYER_LABEL
+    return os.path.basename(str(exe or ''))
+
 
 
 def _common_player_paths():
@@ -755,7 +779,7 @@ def player_candidates():
     seen, out = set(), []
 
     def add(p, source):
-        if not p:
+        if not p or str(p).strip() == SYSTEM_PLAYER:
             return
         try:
             key = os.path.normcase(os.path.abspath(str(p)))
@@ -771,7 +795,12 @@ def player_candidates():
                     'kind_label': _KIND_LABEL.get(_player_kind(str(p)), ''),
                     'exists': True, 'source': source})
 
+    # 系统播放器不是文件，永远列在最前面；选了就走 Windows 默认程序打开。
+    out.append({'path': SYSTEM_PLAYER, 'name': SYSTEM_PLAYER_LABEL,
+                'kind': 'system', 'kind_label': '系统自带',
+                'exists': True, 'source': 'system'})
     add(CFG.get('player_exe'), 'chosen')
+
     for p in (CFG.get('mpv') or []):
         add(p, 'config')
     for name in ('mpv', 'vlc'):
@@ -791,7 +820,7 @@ def player_payload():
 def set_player_choice(exe):
     """用户亲手选的播放器写进 config.json（空字符串 = 恢复自动挑）。"""
     exe = (exe or '').strip().strip('"')
-    if exe and not os.path.isfile(exe):
+    if exe and exe != SYSTEM_PLAYER and not os.path.isfile(exe):
         return False, '找不到这个文件：%s' % exe
     raw = {}
     if os.path.isfile(CONFIG_PATH):
@@ -806,7 +835,7 @@ def set_player_choice(exe):
         json.dump(raw, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_PATH)
     CFG['player_exe'] = exe
-    return True, ('已改用 %s' % os.path.basename(exe)) if exe else '已恢复自动挑选'
+    return True, ('已改用 %s' % _player_label(exe)) if exe else '已恢复自动挑选'
 
 
 def _mpv_pipe_cmd(obj):
@@ -1131,12 +1160,128 @@ def _watch_play(pid, title, u_rel, t0, wait=20.0):
     threading.Thread(target=run, daemon=True).start()
 
 
+_SYS_PLAYER_EXES = ('Video.UI.exe', 'Microsoft.Media.Player.exe', 'wmplayer.exe',
+                    'MediaPlayer.exe', 'MoviesTV.exe')
+
+
+def _sys_player_pid(since_ts, marker=''):
+    """系统默认播放器是 Windows 按文件关联起的进程，拿不到 PID ——
+    起完之后找「命令行里带我们这份清单文件名、且启动时间不早于发起时刻」的那个进程，
+    认成我们的窗口（只用于换台时收旧窗；找不到就返回 0，退化成不跟踪，不误杀别人）。"""
+    try:
+        m = re.sub(r"['\"]", '', str(marker or ''))
+        if m:
+            cond = "($_.CommandLine -and $_.CommandLine -like '*%s*')" % m
+        else:
+            cond = "($_.Name -match 'PotPlayer|mpv|vlc|wmplayer|Video.UI|Media.Player')"
+        script = ("Get-CimInstance Win32_Process | Where-Object { %s } | "
+                  "Select-Object ProcessId,CreationDate | ConvertTo-Json -Compress" % cond)
+        ps = subprocess.run(['C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+                             '-NoProfile', '-Command', script],
+                            capture_output=True, timeout=15, creationflags=0x08000000)
+        raw = (ps.stdout or b'').decode('utf-8', 'replace') if isinstance(ps.stdout, bytes) else (ps.stdout or '')
+        raw = raw.strip()
+        if not raw:
+            return 0
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        best, best_ts = 0, 0.0
+        for it in data:
+            ts = _cim_ts(it.get('CreationDate'))
+            if ts and ts >= since_ts - 5 and ts > best_ts:
+                best_ts, best = ts, int(it.get('ProcessId') or 0)
+        return best
+    except Exception:
+        return 0
+
+
+def _cim_ts(v):
+    """进程启动时间：ConvertTo-Json 给的是 /Date(1796204400992)/（毫秒），
+    直接取 CIM 对象时是 20261202173000.123456+480 这种串 —— 两种都认，换 epoch 秒。"""
+    try:
+        t = str(v or '').strip()
+        m = re.match(r'/Date\((-?\d+)', t)
+        if m:
+            return int(m.group(1)) / 1000.0
+        if len(t) < 14:
+            return 0.0
+        return time.mktime(time.strptime(t[:14], '%Y%m%d%H%M%S'))
+    except Exception:
+        return 0.0
+
+
+def _wmplayer_path():
+    """Windows 自带播放器（Windows Media Player）。本机实测它是独立 exe，
+    能直接把 m3u 清单吃掉，换台时按 PID 收旧窗最干净。"""
+    for p in (os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'),
+                           'Windows Media Player', 'wmplayer.exe'),
+              os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                           'Windows Media Player', 'wmplayer.exe')):
+        if os.path.isfile(p):
+            return p
+    return ''
+
+
+def _play_with_system(url, title=''):
+    """系统播放器（Windows 自带）：优先 Windows Media Player，没装才退回「按文件关联打开」。
+    只喂小 m3u 清单：窗口标题就是台名；换台前先收掉我们上次起的那个窗口，仍然只有一个。
+    没有 IPC，采不到流畅度数据 —— 诊断里如实说「系统播放器不支持采样」，不误报卡顿。"""
+    with _mpv_lock:
+        try:
+            src = _title_playlist(url, title) if title else None
+            _kill_ours()
+            t0 = time.time()
+            pid = 0
+            wmp = _wmplayer_path()
+            if wmp and src:
+                try:
+                    p = subprocess.Popen([wmp, src], close_fds=True,
+                                         creationflags=0x08000000)
+                    pid = int(p.pid)
+                except Exception:
+                    pid = 0
+            if not pid:
+                if src:
+                    os.startfile(src)          # noqa: 只在 Windows 上有
+                else:
+                    os.startfile(url)
+                pid = _sys_player_pid(t0, os.path.basename(src) if src else '')
+            _mpv['pid'] = pid
+            _mpv['exe'] = SYSTEM_PLAYER
+            _mpv['url'] = url
+            _mpv['lowcost'] = False
+            with _QLOCK:
+                _QUALITY.update(last=None, samples=0, title='', kind='system',
+                                gen=int(_QUALITY.get('gen') or 0) + 1)
+            if pid:
+                _watch_play(pid, title, _rel_of(url), t0)   # 有 PID 才盯，避免误记
+                log('系统播放器: 已交出去播放（PID %d，%s）%s'
+                    % (pid, 'Windows Media Player' if wmp else '按文件关联',
+                       (' -> ' + (title or '')) if title else ''))
+            else:
+                log('系统播放器: 已交给 Windows 自带播放器（没拿到 PID，换台时按进程名收旧窗）')
+            return True, ''
+        except Exception as e:
+            return False, str(e)
+
+
+def _rel_of(url):
+    try:
+        u = urllib.parse.urlparse(str(url))
+        return u.path + (('?' + u.query) if u.query else '')
+    except Exception:
+        return str(url)
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
         return False, ('没找到本机播放器：装一个 mpv 或 VLC（推荐 VLC，官网直装），'
                        '或把任意播放器 exe 的完整路径填进 config.json 的 mpv 列表')
     kind = _player_kind(exe)
+    if kind == 'system':
+        return _play_with_system(url, title)
     # 4K 降负只对 mpv 系（含 Yaoplayer 套壳）生效：VLC / PotPlayer 不认这些参数，绝不带。
     lowcost = bool(kind == 'mpv' and _is_4k_title(title))
     with _mpv_lock:
@@ -1392,7 +1537,7 @@ def build_diag():
     # ⑤ 播放器
     exe = player_path()
     chk(bool(exe), '本机播放器',
-        ('%s（%s）' % (os.path.basename(exe), _player_kind(exe))) if exe else '没找到 mpv / VLC / PotPlayer')
+        ('%s（%s）' % (_player_label(exe), _player_kind(exe))) if exe else '没找到 mpv / VLC / PotPlayer')
     chk(True, '播放窗口', ('开着，正在放 %s' % _mpv.get('url')) if _ours_alive() else '当前没开')
     # ⑥ 播放失败（真放不出来的记账）
     total, recent = _play_fail_stats()
