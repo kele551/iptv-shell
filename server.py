@@ -949,18 +949,19 @@ _LOWCOST_ARGS = [
     '--cache=yes',             # 4K 分片 28 MB 一片，缓冲给足，别在网络抖一下时也去丢帧
     '--demuxer-readahead-secs=20',
     '--demuxer-max-bytes=512MiB',
-    '--deband=no',             # 关去色带
-    '--dither=no',             # 关抖动
+    '--deband=no',             # 关去色带（省 GPU；HDR 转换靠下面的 dither 补）
+    '--dither=yes',            # 保留抖动：bt.2020/HLG → 8bit 屏幕不做抖动会出色带，看着比之前糊
     '--vf=',                   # 关滤镜
     '--glsl-shaders=',         # 关着色器（Yaoplayer 的超分/补帧也在这里被让开）
-    '--scale=bilinear',        # 高质量缩放改最轻
-    '--cscale=bilinear',
-    '--dscale=bilinear',
+    '--scale=spline36',        # 2026-12-02 用户反馈「清晰度不如之前」：bilinear 太软，
+    '--cscale=spline36',       # spline36 是常用性价比档，比 lanczos 轻、比 bilinear 锐；
+    '--dscale=spline36',       # 4K 台是 3840x2160 降到 2560x1440，主要吃 dscale
     '--correct-downscaling=no',
     '--linear-downscaling=no',
     '--sigmoid-upscaling=no',
     '--hdr-compute-peak=no',   # 关 HLG/HDR 逐帧峰值检测（最吃 GPU 的一项）
-    '--tone-mapping=linear',   # 最简单的色调映射
+    '--tone-mapping=bt.2390',  # 之前用 linear 图省事，实测 4K 台是 BT.2020 / HLG 的 HDR 源，
+                               # linear 映射会发灰、暗部没层次，用户看着就是"不清晰"；改 bt.2390。
 ]
 
 
