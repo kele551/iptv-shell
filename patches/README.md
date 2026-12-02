@@ -3,6 +3,17 @@
 外壳是 onedir 包，`server.py` 本来就是外挂文件：改界面/逻辑不用重新打包，只发签名补丁，**下次启动生效**。
 补丁只覆盖 `server.py`（必要时带 `web/`）；**用户的 `config.json`、`providers/`、`data/` 永远不进补丁**。
 
+## 现在发到哪了（2026-12-02）
+
+| 项 | 值 |
+|---|---|
+| 已生效 | **seq=2**（修播放冷启动误记错误 + 页面角落版本提示 + `/api/update.json`） |
+| 下个补丁从 | **seq=3** 起 |
+| `min_launcher` | **1.1.14**（先装 1.1.14 修订包，才会读用户目录的补丁） |
+| seq=1 | 已撤，**不要复用这个号**（它会把 server.py 换回旧代码） |
+
+`seq` 只能加不能减；已经发出去的号不许改内容再发（签名与校验和都会对不上）。
+
 ## 客户端怎么用
 
 - `launch.py` 在加载 server.py 前 `boot()`；`server.py` 起服务后 `start_watchdog(端口, '/api/diag')`。
@@ -10,13 +21,21 @@
 - 补丁文件、状态、日志都在**用户可写目录**：`%LOCALAPPDATA%\IPTV外壳\patch\`（`.hotpatch-shell/`、`hotpatch-shell.log`）。
   这样装在 `Program Files` 也不需要管理员，安装位置不影响热更；自测可用环境变量 `IPTV_PATCH_DIR` 换位置。
 - `launch.py` 加载顺序：用户补丁目录 → 安装目录(`_internal`) → 包内，所以补丁永远优先于包里的旧文件。
-- `/api/diag` 的 `patchSeq` 是当前生效序号。
+- `/api/meta` 的 `patchSeq` 是当前生效序号；装完第一次启动要自证健康（`/api/diag` 能通），连续两次没自证自动回滚。
+- 补丁日志长这样才算通：`补丁 seq=N 已落盘` → 下次启动 `启动自证通过，补丁 seq=N 生效`。
+
+## 版本提示（不是补丁，但同一个仓库）
+
+- 仓库根与 `docs/` 各一份 `version.json`（`app=shell`、`version`、`release_url`）；服务端 `/api/update.json`
+  拉三源（raw → Pages → jsDelivr）比版本号，**只提示不自动下载**，页面左下角出现「有新版本 x，点这里升级」。
+- 它是**服务端注入**的：只发 `server.py` 补丁就能带上这个功能，不用换 `web/index.html`。
+- 换版本号时改 `version.json`（两处保持一致），别写进补丁。
 
 ## 出一份补丁
 
 ```bat
 python F:\Harness\projects\热点新闻\tools\热更原型.py pack ^
-  --app shell --seq 2 ^
+  --app shell --seq 3 ^
   --src  <改了文件的暂存目录> ^
   --files server.py ^
   --out  F:\Harness\projects\IPTV外壳模板\patches ^
@@ -24,3 +43,11 @@ python F:\Harness\projects\热点新闻\tools\热更原型.py pack ^
 ```
 
 三件套（`patch.json` / `patch.sig` / `shell-patch-<seq>.zip`）**原样复制**到 `docs/patches/`，不要重新 pack（时间戳变了签名就变）。
+
+发完必须回读核对：`/api/diag` 的 `patchSeq` 变成新号、`errors` 为空、`/api/update.json` 能返回 `has_update`。
+
+## 首发的两个坑（别再踩）
+
+1. **补丁目录必须在用户区**。曾经落到 `Program Files\<程序>\_internal`，普通用户写不进去，热更永远装不上，日志只留一句「权限不足」。
+2. **`min_launcher` 别乱写**。装的是 1.1.13 的包，`min_launcher=1.1.14` 的补丁会被直接跳过（日志：`需要新外壳`），
+   这是有意为之：老包加载顺序还是旧逻辑，补丁装了也不生效。
