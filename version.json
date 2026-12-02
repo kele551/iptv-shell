@@ -1,0 +1,12 @@
+{
+  "app": "shell",
+  "version": "1.1.14",
+  "released": "2026-12-02",
+  "release_url": "https://github.com/kele551/iptv-shell/releases/latest",
+  "zip": {
+    "url": "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip",
+    "size": 10582668,
+    "sha256": "e1c3151f4da6b9f2108ef995b1d7d24a1d07cebf1eafaf960b794c7295e526c7"
+  },
+  "notes": "12-02 修订：补丁落用户目录、页面版本徽章、一键升级"
+}

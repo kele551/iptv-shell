@@ -1,0 +1,10 @@
+{
+  "app": "shell",
+  "seq": 2,
+  "min_launcher": "1.1.14",
+  "at": "2026-12-02 17:10",
+  "note": "修播放冷启动误记错误；页面角落提示新版本；新增 /api/update.json",
+  "files": {
+    "server.py": "e816fa2d50367c0a8b03063297f61980aa31503a1b280c0c635c286a626de482"
+  }
+}

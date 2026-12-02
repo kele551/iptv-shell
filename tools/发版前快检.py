@@ -262,7 +262,9 @@ def check_diag_play():
         u = "/快检-根本没有这片子.m3u8"
         urllib.request.urlopen(base + "/play?u=" + urllib.parse.quote(u) + "&t="
                                + urllib.parse.quote("快检假片"), timeout=25).read()
-        time.sleep(23)                       # 等看门狗（20 秒，2026-12-01 由 9 秒放宽）跑完
+        time.sleep(12)
+        _kill_player_of(port)                # 真放不出来用户也会关窗；关窗 = 这条流没成
+        time.sleep(40)                       # 等看门狗跑完（20+25 秒，2026-12-02 冷启动不再误记后放宽）
         d = json.loads(urllib.request.urlopen(base + "/api/diag", timeout=20)
                        .read().decode("utf-8"))
         errs = d.get("errors") or []
@@ -520,6 +522,76 @@ def check_player_pick():
             pass
 
 
+def check_update_hint():
+    """新版本要能让用户自己发现（2026-12-02 用户要求）：/api/update.json 说得出「有新版」，
+    首页角落出现「有新版本 x，点这里升级」。本机起一个 9.9.9 的假清单量，不靠外网。"""
+    import http.server
+    import functools
+    import threading
+    port, uport = free_port(), free_port()
+    tmp = os.environ.get("TEMP") or "/tmp"
+    upd = os.path.join(tmp, "iptv_upd_%d" % port)
+    cache = os.path.join(tmp, "iptv_upd_cache_%d" % port)
+    cfgp = os.path.join(tmp, "iptv_upd_cfg_%d.json" % port)
+    os.makedirs(upd, exist_ok=True)
+    with open(os.path.join(upd, "version.json"), "w", encoding="utf-8") as f:
+        json.dump({"app": "shell", "version": "9.9.9", "release_url": "https://example.com/rel"}, f)
+    try:
+        c = dict(cfg())
+        c.update({"port": port, "provider": "mock", "cache_dir": cache,
+                  "mpv_pipe": "\\\\.\\pipe\\iptv-upd-%d" % port})
+        with open(cfgp, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
+    except Exception as e:
+        add(False, "有新版本会提示", "写临时配置失败：%r" % e)
+        return
+    h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=upd)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", uport), h)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1",
+               IPTV_UPDATE_BASE="http://127.0.0.1:%d" % uport)
+    proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port),
+                             "--provider", "mock"], cwd=PROJ, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = "http://127.0.0.1:%d" % port
+    try:
+        for _ in range(40):
+            try:
+                urllib.request.urlopen(base + "/status", timeout=2).read()
+                break
+            except Exception:
+                time.sleep(0.3)
+        d, got = {}, False
+        for _ in range(40):                     # 清单是后台线程拉的，等它回来
+            try:
+                d = json.loads(urllib.request.urlopen(base + "/api/update.json", timeout=5)
+                               .read().decode("utf-8"))
+                got = bool(d.get("checked"))
+            except Exception:
+                d, got = {}, False
+            if got:
+                break
+            time.sleep(0.5)
+        html = urllib.request.urlopen(base + "/", timeout=10).read().decode("utf-8", "replace")
+        add(bool(d.get("has_update")) and "9.9.9" in str(d.get("latest")) and "有新版本" in html,
+            "有新版本会提示",
+            "最新 %s / 当前 %s / 提示%s" % (d.get("latest"), d.get("current"),
+                                      "已出现" if "有新版本" in html else "没出现"))
+    except Exception as e:
+        add(False, "有新版本会提示", repr(e)[:160])
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+        httpd.shutdown()
+        for d0 in (upd, cache):
+            try:
+                shutil.rmtree(d0, ignore_errors=True)
+            except Exception:
+                pass
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true")
@@ -534,6 +606,7 @@ def main():
     check_token_warn()
     check_player_pick()
     check_diag_play()
+    check_update_hint()
     if not a.no_ui:
         check_ui()
     check_upgrade()

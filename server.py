@@ -500,6 +500,58 @@ def _norm_code(c):
     return re.sub(r'[^A-Za-z0-9_\-.]', '', c)
 
 
+# ── 版本检查（只提示，不自动下载：下载与覆盖仍走包里的 升级.bat）─────────
+UPDATE_URLS = [
+    'https://raw.githubusercontent.com/kele551/iptv-shell/main/version.json',
+    'https://kele551.github.io/iptv-shell/version.json',
+    'https://cdn.jsdelivr.net/gh/kele551/iptv-shell@main/version.json',
+]
+_UPDATE = {'at': 0.0, 'busy': False, 'data': {}}
+_UPDATE_TTL = 6 * 3600
+
+
+def _vtuple(s):
+    m = re.search(r'(\d+)\.(\d+)\.(\d+)', str(s or ''))
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def _update_fetch():
+    base = (os.environ.get('IPTV_UPDATE_BASE') or '').strip().rstrip('/')
+    urls = [base + '/version.json'] if base else UPDATE_URLS
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers={'User-Agent': 'iptv-shell'})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                j = json.loads(r.read().decode('utf-8'))
+            if str(j.get('app') or 'shell') != 'shell':
+                continue
+            _UPDATE['data'] = j
+            _UPDATE['at'] = time.time()
+            return
+        except Exception:
+            continue
+
+
+def update_info():
+    stale = (time.time() - float(_UPDATE['at'] or 0)) > _UPDATE_TTL
+    if stale and not _UPDATE['busy']:
+        _UPDATE['busy'] = True
+
+        def bg():
+            try:
+                _update_fetch()
+            finally:
+                _UPDATE['busy'] = False
+        threading.Thread(target=bg, daemon=True).start()
+    d = _UPDATE['data'] or {}
+    cur = BUILD_ID
+    latest = str(d.get('version') or '')
+    has = bool(latest) and _vtuple(latest) > _vtuple(cur)
+    return {'current': cur, 'latest': latest or cur, 'has_update': has,
+            'url': d.get('release_url') or 'https://github.com/kele551/iptv-shell/releases/latest',
+            'checked': _UPDATE['at'] > 0}
+
+
 def render_index(host):
     with open(os.path.join(WEB_DIR, 'index.html'), encoding='utf-8') as f:
         html = f.read()
@@ -508,6 +560,16 @@ def render_index(host):
                             'host': host, 'caps': PROV.caps, 'provider': PROV.name},
                            ensure_ascii=False))
     html = html.replace('<body>', '<body>' + inject, 1)
+    # 有新版本时右下角提示一句（只在有更新时出现，平时不占地方；点开去下载页，不自动装）
+    banner = ('<script>(function(){fetch("/api/update.json").then(function(r){return r.json()})'
+              '.then(function(d){if(!d||!d.has_update)return;var a=document.createElement("a");'
+              'a.href=d.url;a.target="_blank";a.rel="noopener";'
+              'a.textContent="有新版本 "+d.latest+"，点这里升级";'
+              'a.style.cssText="position:fixed;left:10px;bottom:8px;z-index:9999;font-size:12px;'
+              'padding:4px 10px;border-radius:10px;background:#1f6feb;color:#fff;text-decoration:none;'
+              'box-shadow:0 2px 8px rgba(0,0,0,.25)";document.body.appendChild(a);})'
+              '.catch(function(){});})();</script>')
+    html = html.replace('</body>', banner + '</body>', 1)
     # 「直播 / 点播」两个页签永远都在：没有点播数据的线路进去显示空态提示，不留死角也不藏页签
     return html.replace('__TITLE__', PROV.title).replace('__SUB__', PROV.sub)
 
@@ -1034,24 +1096,35 @@ _PLAY_ERR_MIN = 400
 
 def _watch_play(pid, title, u_rel, t0, wait=20.0):
     """起播后盯一眼：播放器到底有没有去拉我们这条流、我们回了几百。
-    没拉 = 没画面；拉回来 4xx/5xx = 源本身放不了；进程秒退也记一笔。
+    没拉 = 没画面；拉回来 4xx/5xx = 源本身放不了；进程自己退出也记一笔。
     只记账（进 /api/diag 的 errors），不改界面、不拦播放。
 
-    2026-12-01：等的时间从 9 秒放到 20 秒 —— Yaoplayer 这种四百多兆的套壳，
-    冷启动经常十几秒才真正开始拉流，9 秒就判「没出画面」会记一堆假错误
-    （用户能看，诊断里却全是红）。真放不了（假地址/坏源）照样 20 秒后记一笔。
+    2026-12-02：20 秒没拉流不再直接记错误 —— 再等 25 秒（合计 45 秒），
+    播放器窗口还活着就只写一行普通日志（冷启动、用户没点播放都属于这种），
+    窗口已经关了 或 源回 4xx 才记「播放失败」。原先会把开程序时的冷启动
+    误记成播放失败，诊断里全是红。
     """
     def run():
         time.sleep(wait)
-        reason = ''
         rec = _FETCH.get(u_rel) or {}
+        ts = float(rec.get('ts') or 0)
+        if ts < t0:
+            time.sleep(25)                  # 冷启动常见十几秒，再给一轮
+            rec = _FETCH.get(u_rel) or {}
+            ts = float(rec.get('ts') or 0)
         code = int(rec.get('code') or 0)
-        if not rec or float(rec.get('ts') or 0) < t0:
-            reason = '播放器 %d 秒内没来拉流（没出画面）' % int(wait)
+        alive = bool(pid) and _mpv.get('pid') == pid and _ours_alive()
+        reason = ''
+        if ts < t0:
+            if alive:
+                # 窗口还在、只是没来拉流：可能是还在缓冲，也可能是用户没真在看 —— 不记错误
+                log('播放未出画面（播放器窗口在，45 秒内没来拉流，按冷启动处理，不记错误）')
+                return
+            reason = '播放器 45 秒内没来拉流，且窗口已经关了'
         elif code >= _PLAY_ERR_MIN:
             reason = '拉了流，但源返回 %d' % code
-        elif pid and _mpv.get('pid') == pid and not _ours_alive():
-            reason = '播放器 %d 秒内自己退出' % int(wait)
+        elif not alive:
+            reason = '播放器 45 秒内自己退出'
         if reason:
             _rlog_error('播放失败', 片名=title or '', 地址=u_rel, 返回码=code or '-', 原因=reason)
             _maybe_report('播放失败')      # opt-in 时上报（脱敏后只发类型，不发片名/地址）
@@ -1679,6 +1752,10 @@ class Handler(BaseHTTPRequestHandler):
                             'caps': PROV.caps, 'desc': PROV.desc, 'port': PORT,
                             'version': BUILD_ID, 'patchSeq': _patch_seq(),
                             'contract': '见 智能体接入指南.md'}, indent=2)
+                return
+
+            if path == '/api/update.json':
+                self._json(update_info(), indent=2)
                 return
 
             if path == '/api/player.json':
