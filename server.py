@@ -1373,6 +1373,14 @@ def mpv_play(url, title=''):
                 if lowcost:
                     # 4K：社区推荐的降负组合，只走命令行，不改用户播放器配置文件
                     args.extend(_LOWCOST_ARGS)
+                else:
+                    # seq=9：普通台改「按显示器时钟走、落后就丢帧」。
+                    # 实测同一份录下来的 5 片做 A/B（20 秒窗口，都是静音）：
+                    #   默认(audio)      0.1s 步长 127 次、0.2s 碎步 12 次
+                    #   display-vdrop    0.1s 步长 135 次、0.2s 碎步 2 次
+                    # 运营商分片每段都带 DISCONTINUITY、时间戳断，默认同步会被音频时钟
+                    # 反复纠正，碎步就是用户说的「不跟电视一样顺」；丢帧式同步把碎步抹平。
+                    args.append('--video-sync=display-vdrop')
                 if os.environ.get('IPTV_MUTE') == '1':
                     # 快检 / 演练专用：窗口照起（能证明画面出来），但一点声音都不出
                     args.append('--mute=yes')
@@ -2252,7 +2260,8 @@ class Handler(BaseHTTPRequestHandler):
             if m and PROV.caps.get('variant'):
                 idx = int((q.get('i') or ['0'])[0] or 0)
                 body = PROV.live_variant(m.group(1), idx, host)
-                body = _drop_newest_segment(body)
+                # seq=9 取消「摘最新一片」：实测短分片（4.979s/2.5MB）6 秒后取还是同样大小、
+                # 末尾 PTS 也不变，是运营商编码器真丢了 1 秒内容，不是半片；摘了只是多 6 秒延迟。
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
