@@ -1286,6 +1286,29 @@ def _rel_of(url):
         return str(url)
 
 
+def _seg_stream_generic(u):
+    """通用流式取片：给没实现 seg_stream 的线路包用（安装目录里的 providers 补丁换不掉）。
+
+    只借 provider 的 _svc() 拿「解码函数 + UA」，剩下由外壳自己 urlopen 边下边发。
+    返回 (状态码, 头字典, 可 read 的对象)；任何环节不满足就抛异常，由调用方退回整段取。
+    """
+    f = getattr(PROV, '_svc', None)
+    if not callable(f):
+        raise RuntimeError('线路没暴露 _svc')
+    s = f()
+    dec = getattr(s, 'dec', None)
+    url = dec(u) if callable(dec) else u
+    if not str(url).lower().startswith('http'):
+        raise RuntimeError('解不出上游地址')
+    h = {'Accept-Encoding': 'identity'}
+    ua = getattr(s, 'UA', '')
+    if ua:
+        h['User-Agent'] = ua
+    r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t'}
+    return r.status, hd, r
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
@@ -2206,8 +2229,52 @@ class Handler(BaseHTTPRequestHandler):
                 if not u:
                     self._send(400, 'bad seg')
                     return
-                st, data, hd = PROV.seg(u)
-                self._send(st, data, (hd or {}).get('Content-Type', 'video/mp2t'))
+                # 2026-12-02 实测改口径：原来的取片是「整段下完再回」，2.9 MB 的 1080p 分片
+                # 首字节要等 1.07 秒（= 整段耗时），播放器只要慢半拍就一顿；
+                # 4K 分片近 30 MB 更明显。改为边下边发（首字节 0.1 秒级），
+                # provider 没实现 seg_stream 的线路自动退回老路径，不影响兼容。
+                fs = getattr(PROV, 'seg_stream', None)
+                r = None
+                if callable(fs):
+                    try:
+                        st, hd, r = fs(u)
+                    except Exception as e:
+                        log('流式取片失败，整段取回退：%s' % e)
+                        r = None
+                if r is None:
+                    # 老线路包（安装目录里的 providers 不会被补丁替换）也走流式：
+                    # 借它的 _svc() 拿到 dec / UA，外壳自己边下边发
+                    try:
+                        st, hd, r = _seg_stream_generic(u)
+                    except Exception as e:
+                        log('流式取片(通用)失败，整段取回退：%s' % e)
+                        r = None
+                if r is None:
+                    st, data, hd = PROV.seg(u)
+                    self._send(st, data, (hd or {}).get('Content-Type', 'video/mp2t'))
+                    return
+                k = self.path.partition('?')[0]
+                if k in _FETCH:
+                    _FETCH[k]['code'] = st or 200
+                self.send_response(st or 200)
+                self.send_header('Content-Type', (hd or {}).get('Content-Type') or 'video/mp2t')
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                try:
+                    while True:
+                        b = r.read(65536)
+                        if not b:
+                            break
+                        self.wfile.write(b)
+                except Exception:
+                    pass          # 播放器换台/关窗主动断开，属正常
+                finally:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
                 return
 
             if path == '/api/vod.check.json':

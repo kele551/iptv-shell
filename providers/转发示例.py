@@ -236,6 +236,24 @@ def _seg_parallel(url, ua):
     return 206, b''.join(parts), last_hd
 
 
+def seg_stream(u):
+    """分片流式转发：边下边发，首字节 0.1 秒级（整段取回要约 1 秒，播放器慢半拍就一顿）。
+
+    外壳在 /seg 里优先用这个；返回 (状态码, 头字典, 可 read 的文件对象)，用完必须 close。
+    """
+    s = _svc()
+    dec = getattr(s, 'dec', None)
+    url = dec(u) if callable(dec) else u
+    ua = getattr(s, 'UA', '')
+    h = {'Accept-Encoding': 'identity'}
+    if ua:
+        h['User-Agent'] = ua
+    req = urllib.request.Request(url, headers=h)
+    r = urllib.request.urlopen(req, timeout=30)
+    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t'}
+    return r.status, hd, r
+
+
 def seg(u):
     """取分片：并发 Range + 短时缓存 + 同片去重；失败自动回退单连接整取。"""
     s = _svc()
