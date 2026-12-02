@@ -7,8 +7,8 @@
 
 | 项 | 值 |
 |---|---|
-| 已发 | **seq=2**（冷启动误记 + 版本提示）、**seq=3**（系统播放器）、**seq=4**（4K50 降负：profile=fast + vo=gpu + video-sync=desync）、**seq=5**（分段流式取片）、**seq=6**（修 `PROV.mod` 取 `_svc`）、**seq=7**（`/seg` 回 Content-Length/Range）、**seq=8**（摘最新分片，seq=9 已撤）、**seq=9**（普通台 `--video-sync=display-vdrop`，取消摘最新分片）、**seq=10**（4K 去掉 desync 改音频同步 + 加大缓冲，修口型对不上） |
-| 下个补丁从 | **seq=11** 起 |
+| 已发 | **seq=2**（冷启动误记 + 版本提示）、**seq=3**（系统播放器）、**seq=4**（4K50 降负：profile=fast + vo=gpu + video-sync=desync）、**seq=5**（分段流式取片）、**seq=6**（修 `PROV.mod` 取 `_svc`）、**seq=7**（`/seg` 回 Content-Length/Range）、**seq=8**（摘最新分片，seq=9 已撤）、**seq=9**（普通台 `--video-sync=display-vdrop`，取消摘最新分片）、**seq=10**（4K 去掉 desync 改音频同步 + 加大缓冲，修口型对不上）、**seq=11**（4K 色调映射改 bt.2390、缩放改 spline36、恢复抖动，修发灰发糊） |
+| 下个补丁从 | **seq=12** 起 |
 | `min_launcher` | **1.1.14**（先装 1.1.14 修订包，才会读用户目录的补丁） |
 | seq=1 | 已撤，**不要复用这个号**（它会把 server.py 换回旧代码） |
 
