@@ -1286,11 +1286,14 @@ def _rel_of(url):
         return str(url)
 
 
-def _seg_stream_generic(u):
+def _seg_stream_generic(u, rng=None):
     """通用流式取片：给没实现 seg_stream 的线路包用（安装目录里的 providers 补丁换不掉）。
 
     只借 provider 的 _svc() 拿「解码函数 + UA」，剩下由外壳自己 urlopen 边下边发。
     返回 (状态码, 头字典, 可 read 的对象)；任何环节不满足就抛异常，由调用方退回整段取。
+    rng 是播放器发来的 Range（清单里带 EXT-X-BYTERANGE 时 ffmpeg 一定会发），
+    原样转给上游并把 Content-Range 回给播放器——不回就会变成「未知长度、读到断开」，
+    实测这是每秒一次小顿挫的来源。
     """
     mod = getattr(PROV, 'mod', None) or PROV
     f = getattr(mod, '_svc', None)
@@ -1305,8 +1308,12 @@ def _seg_stream_generic(u):
     ua = getattr(s, 'UA', '')
     if ua:
         h['User-Agent'] = ua
+    if rng:
+        h['Range'] = rng
     r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
-    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t'}
+    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t',
+          'Content-Length': r.headers.get('Content-Length'),
+          'Content-Range': r.headers.get('Content-Range')}
     return r.status, hd, r
 
 
@@ -2235,10 +2242,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 4K 分片近 30 MB 更明显。改为边下边发（首字节 0.1 秒级），
                 # provider 没实现 seg_stream 的线路自动退回老路径，不影响兼容。
                 fs = getattr(getattr(PROV, 'mod', None) or PROV, 'seg_stream', None)
+                rng = (self.headers.get('Range') or '').strip() or None
                 r = None
                 if callable(fs):
                     try:
-                        st, hd, r = fs(u)
+                        try:
+                            st, hd, r = fs(u, rng)
+                        except TypeError:
+                            st, hd, r = fs(u)
                     except Exception as e:
                         log('流式取片失败，整段取回退：%s' % e)
                         r = None
@@ -2246,7 +2257,7 @@ class Handler(BaseHTTPRequestHandler):
                     # 老线路包（安装目录里的 providers 不会被补丁替换）也走流式：
                     # 借它的 _svc() 拿到 dec / UA，外壳自己边下边发
                     try:
-                        st, hd, r = _seg_stream_generic(u)
+                        st, hd, r = _seg_stream_generic(u, rng)
                     except Exception as e:
                         log('流式取片(通用)失败，整段取回退：%s' % e)
                         r = None
@@ -2259,6 +2270,13 @@ class Handler(BaseHTTPRequestHandler):
                     _FETCH[k]['code'] = st or 200
                 self.send_response(st or 200)
                 self.send_header('Content-Type', (hd or {}).get('Content-Type') or 'video/mp2t')
+                # 长度/区间必须原样回：清单带 EXT-X-BYTERANGE 时 ffmpeg 会发 Range，
+                # 我们不给 Content-Length 它就当「未知长度」，实测每秒一次小顿挫
+                if (hd or {}).get('Content-Length'):
+                    self.send_header('Content-Length', str(hd['Content-Length']))
+                if (hd or {}).get('Content-Range'):
+                    self.send_header('Content-Range', str(hd['Content-Range']))
+                self.send_header('Accept-Ranges', 'bytes')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Connection', 'close')

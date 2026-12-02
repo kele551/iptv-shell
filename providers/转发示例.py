@@ -236,7 +236,7 @@ def _seg_parallel(url, ua):
     return 206, b''.join(parts), last_hd
 
 
-def seg_stream(u):
+def seg_stream(u, rng=None):
     """分片流式转发：边下边发，首字节 0.1 秒级（整段取回要约 1 秒，播放器慢半拍就一顿）。
 
     外壳在 /seg 里优先用这个；返回 (状态码, 头字典, 可 read 的文件对象)，用完必须 close。
@@ -248,9 +248,13 @@ def seg_stream(u):
     h = {'Accept-Encoding': 'identity'}
     if ua:
         h['User-Agent'] = ua
+    if rng:
+        h['Range'] = rng            # 清单带 BYTERANGE 时播放器会发 Range，要原样转给上游
     req = urllib.request.Request(url, headers=h)
     r = urllib.request.urlopen(req, timeout=30)
-    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t'}
+    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t',
+          'Content-Length': r.headers.get('Content-Length'),
+          'Content-Range': r.headers.get('Content-Range')}
     return r.status, hd, r
 
 
