@@ -928,23 +928,35 @@ def _kill_ours():
         _QUALITY['samples'] = 0
 
 
-# ---------------------------------------------------------------- 4K 降负（2026-11-30）
-# 4K 台（HEVC 10bit / HLG / 50fps）在核显机上，卡的根因是解码+渲染后处理，不是取片
-# （实测 29MB 分片并行代理 1 秒取完，远低于 6 秒窗口）。社区（mpv PlayKit FAQ）通行解法：
-# 关高负载渲染项。这里只在启动 mpv 时按命令行参数注入，不改用户播放器配置文件——
-# 通用版要给别的用户的播放器用，绝不能动任何一台机器上的 mpv.conf。
-# 只在 mpv 系（含 Yaoplayer 套壳）生效，VLC / PotPlayer 完全不受影响。
+# ---------------------------------------------------------------- 4K 降负（2026-11-30，2026-12-02 实测改口径）
+# 4K 台（HEVC 10bit / HLG / 50fps）在核显机上，卡的根因是**渲染**，不是解码、也不是取片
+# （实测 decoder-frame-drop-count 一直是 0，frame-drop-count 每秒掉 5 帧）。
+# 2026-12-02 在本机 Intel UHD 730 + 2560×1440 上逐项实测（北京卫视4K 50fps，每档 25 秒）：
+#   默认（Yaoplayer 自带 vo=gpu-next + HQ 渲染组）  约 146 帧/25秒  ← 用户看到的卡
+#   profile=fast 但仍 gpu-next                    约 39 帧
+#   profile=fast + vo=gpu（传统渲染器）            0~24 帧         ← 采用这套
+#   hwdec=no（CPU 解码）                          160 帧（更差，别用）
+# 社区出处：mpv 官方 options 文档（demuxer 缓存/硬件解码）、hooke007/mpv_PlayKit 性能页
+# （高负载项要关）、Streamlink 常见问题（mpv --cache=yes --demuxer-max-bytes）。
+# 只注入命令行参数，**绝不改用户播放器配置文件**；VLC / PotPlayer 完全不受影响。
 _LOWCOST_ARGS = [
-    '--hwdec=d3d11va',        # 纯硬解，不走 *-copy（社区：copy 吃显存带宽）
-    '--video-sync=audio',     # 不加剧同步负担
-    '--deband=no',            # 关去色带
-    '--vf=',                  # 关滤镜
-    '--glsl-shaders=',        # 关着色器
-    '--scale=bilinear',       # 高质量缩放改最轻
+    '--profile=fast',          # 最轻的渲染组：缩放/抖动全降级（换来不卡）
+    '--vo=gpu',                # 传统渲染器，本机核显上比 gpu-next 明显稳
+    '--hwdec=d3d11va',         # 纯硬解，不走 *-copy
+    '--video-sync=desync',     # 4K50 关键：audio 同步会反复丢帧（实测同一台 0/11/24/31/56/94 帧），
+                               # desync 实测 0/0/2/4，稳定不丢；只用于 4K 降负，非 4K 不动
+    '--deband=no',             # 关去色带
+    '--dither=no',             # 关抖动
+    '--vf=',                   # 关滤镜
+    '--glsl-shaders=',         # 关着色器（Yaoplayer 的超分/补帧也在这里被让开）
+    '--scale=bilinear',        # 高质量缩放改最轻
     '--cscale=bilinear',
     '--dscale=bilinear',
-    '--hdr-compute-peak=no',  # 关 HLG/HDR 逐帧峰值检测（最吃 GPU 的一项）
-    '--tone-mapping=linear',  # 最简单的色调映射
+    '--correct-downscaling=no',
+    '--linear-downscaling=no',
+    '--sigmoid-upscaling=no',
+    '--hdr-compute-peak=no',   # 关 HLG/HDR 逐帧峰值检测（最吃 GPU 的一项）
+    '--tone-mapping=linear',   # 最简单的色调映射
 ]
 
 
