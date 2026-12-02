@@ -20,6 +20,7 @@ import glob
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -1345,6 +1346,212 @@ def _seg_stream_generic(u, rng=None):
     return r.status, hd, r
 
 
+# ---------------------------------------------------------------- 分片整流（2026-12-02）
+# 实测根因（有数据，不是猜的）：运营商 HLS 是「先把地址挂进清单、再往里写文件」。
+#   同一个地址：刚出现时 2 504 348 字节（4.98 秒画面），20 秒后同一地址变 3 005 180 字节（5.99 秒）。
+#   播放器（mpv / VLC 都一样）清单一出就去拉最新那一片，正好拿到半个片，少的恰好约 1 秒，
+#   表现就是「每 1~2 分钟定住一下」。电视不卡是因为机顶盒走组播，根本不碰这套边写边读。
+# 对策：外壳自己把分片拿全（明显短于近期完整片就等一会儿重取），再整片交给播放器；
+#      同时缓存最近几片 —— 播放器重试、拖拽、多连接都只打一次上游。
+# 这一段不依赖线路包（安装目录里的 providers 补丁换不掉），所以写在 server.py 里。
+_SEGBUF = {}                      # /seg 的 u 参数 -> (时间戳, 字节, 类型)
+_SEGBUF_FLIGHT = {}               # u -> Event，同一片并发只取一次
+_SEGBUF_LOCK = threading.Lock()
+_SEGBUF_MAXB = 96 * 1024 * 1024   # 4K 一片 28 MB，留三片余量
+_SEGEXP = {}                      # 上游片目录 -> 最近几片的完整大小
+_SEGEXP_LOCK = threading.Lock()
+_SEGSIZE = {}                     # /seg 的 u 参数 -> 清单里声明的字节数（EXT-X-BYTERANGE，最准）
+_SEGSIZE_LOCK = threading.Lock()
+_SEG_SHORT = {'n': 0, 'last': ''}  # 诊断用：修过几片短片
+
+
+def _seg_upstream(u):
+    """把 /seg 的 u 参数解成上游绝对地址 + UA（线路包只提供 dec，不参与取片）"""
+    mod = getattr(PROV, 'mod', None) or PROV
+    f = getattr(mod, '_svc', None)
+    s = f() if callable(f) else mod
+    dec = getattr(s, 'dec', None)
+    url = dec(u) if callable(dec) else u
+    if not str(url).lower().startswith('http'):
+        raise RuntimeError('解不出上游地址')
+    return url, getattr(s, 'UA', '')
+
+
+def _seg_expect(url):
+    """近期同目录完整片的大小（中位数以上），拿不到就 None（不做长度判断）"""
+    d = url.rsplit('/', 1)[0]
+    with _SEGEXP_LOCK:
+        arr = list(_SEGEXP.get(d) or [])
+    if len(arr) < 2:
+        return None
+    arr.sort()
+    return arr[len(arr) // 2:][0]
+
+
+def _seg_declared(u):
+    """清单里对这一片声明的字节数（EXT-X-BYTERANGE）。只作参考：实测它对不齐，
+    有的片声明 3 006 496 实际 3 052 932，有的反过来，拿它当尺子会把好片当短片。"""
+    with _SEGSIZE_LOCK:
+        return _SEGSIZE.get(u)
+
+
+def _seg_note_sizes(body):
+    """从我们自己生成的清单里记下「每片声明多大」，只用于诊断，不参与判断。"""
+    last = None
+    for ln in (body or '').splitlines():
+        ln = ln.strip()
+        if ln.startswith('#EXT-X-BYTERANGE'):
+            try:
+                last = int(ln.split(':', 1)[1].split('@')[0].split(',')[0])
+            except Exception:
+                last = None
+            continue
+        if ln.startswith('#') or not ln:
+            continue
+        if last:
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(ln).query)
+                key = (qs.get('u') or [''])[0]
+                if key:
+                    with _SEGSIZE_LOCK:
+                        _SEGSIZE[key] = last
+                        if len(_SEGSIZE) > 400:
+                            for k in list(_SEGSIZE)[:200]:
+                                _SEGSIZE.pop(k, None)
+            except Exception:
+                pass
+        last = None
+
+
+def _ts_span(d):
+    """扫 TS 里带 PES 头的包的 PTS，算这一片有多长（秒）。实测 3 MB 只要 1 毫秒。
+
+    这是判断「片写完没写完」唯一靠谱的尺子：写了一半的片一定是「短」的
+    （实测 4.98 秒 vs 完整 5.99 秒），而字节数会因变码率上下浮动、清单里声明的字节数也对不齐。
+    """
+    n = len(d)
+    if n < 400:
+        return None
+    pkt = 188
+    first = last = None
+    i = 0
+    while i + pkt <= n:
+        if d[i] != 0x47 or not (d[i + 1] & 0x40):
+            i += 1
+            continue
+        j = i + 4
+        if d[i + 3] & 0x20:
+            j += 1 + d[i + 4]
+        if d[j:j + 3] == b'\x00\x00\x01' and j + 13 < n:
+            f = d[j + 7]
+            if f & 0x80:
+                p = (((d[j + 9] >> 1) & 7) << 30 | d[j + 10] << 22
+                     | (d[j + 11] >> 1) << 15 | d[j + 12] << 7 | d[j + 13] >> 1)
+                if first is None:
+                    first = p
+                last = p
+        i += pkt
+    if first is None or last is None or last == first:
+        return None
+    return (last - first) / 90000.0
+
+
+def _seg_expect_dur(url):
+    d = url.rsplit('/', 1)[0]
+    with _SEGEXP_LOCK:
+        arr = list(_SEGEXP.get(d) or [])
+    if not arr:
+        return None
+    arr.sort()
+    return arr[len(arr) // 2]
+
+
+def _seg_full(url, ua, budget=6.0):
+    """整片取回，并确认「片是写完的」：时长明显短于近期完整片就等 0.4 秒重取
+    （重取挂随机参数绕开边缘缓存，实测同一地址有时一次就拿到完整片）。返回 (字节, 类型)。"""
+    h = {'Accept-Encoding': 'identity'}
+    if ua:
+        h['User-Agent'] = ua
+    t0, best, bestdur, ctype, n = time.time(), b'', None, 'video/mp2t', 0
+    while True:
+        n += 1
+        uu = url if n == 1 else url + ('&' if '?' in url else '?') + '_r=%d' % random.randint(10 ** 6, 10 ** 7)
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(uu, headers=h), timeout=30)
+            b = r.read()
+            ctype = r.headers.get('Content-Type') or ctype
+        except Exception:
+            b = b''
+        if len(b) > len(best):
+            best, bestdur = b, _ts_span(b)
+        exp = _seg_expect_dur(url)
+        ok = bool(best) and (bestdur is None
+                             or (exp and bestdur >= exp * 0.93)
+                             or (not exp and bestdur >= 3.0))
+        if ok:
+            break
+        if n >= 10 or time.time() - t0 > budget:
+            break
+        time.sleep(0.4)
+    if ok and bestdur:
+        d = url.rsplit('/', 1)[0]
+        with _SEGEXP_LOCK:
+            arr = _SEGEXP.setdefault(d, [])
+            arr.append(bestdur)
+            del arr[:-6]
+    elif ok is False and best:
+        # 修不回来（上游就是短）：记一次进诊断，但照样交出去，别让播放器干等
+        _SEG_SHORT['n'] += 1
+        _SEG_SHORT['last'] = '%s %.2f 秒' % (url.rsplit('/', 1)[-1].split('?')[0],
+                                            bestdur if bestdur else -1)
+    return best, ctype
+
+
+def _segbuf_trim():
+    tot = sum(len(v[1]) for v in _SEGBUF.values())
+    if tot <= _SEGBUF_MAXB:
+        return
+    for k in sorted(_SEGBUF, key=lambda k: _SEGBUF[k][0]):
+        if tot <= _SEGBUF_MAXB * 0.7:
+            break
+        tot -= len(_SEGBUF[k][1])
+        _SEGBUF.pop(k, None)
+
+
+def _seg_ready(u):
+    """拿到一整片（先用缓存，没有再取）。同片并发只让一个线程去上游。返回 (字节, 类型)。"""
+    with _SEGBUF_LOCK:
+        it = _SEGBUF.get(u)
+        if it:
+            return it[1], it[2]
+        ev = _SEGBUF_FLIGHT.get(u)
+        leader = ev is None
+        if leader:
+            ev = threading.Event()
+            _SEGBUF_FLIGHT[u] = ev
+    if not leader:
+        ev.wait(20)
+        with _SEGBUF_LOCK:
+            it = _SEGBUF.get(u)
+        if it:
+            return it[1], it[2]
+        raise RuntimeError('同片取片失败')
+    try:
+        url, ua = _seg_upstream(u)
+        data, ctype = _seg_full(url, ua)
+        if not data:
+            raise RuntimeError('空片')
+        with _SEGBUF_LOCK:
+            _SEGBUF[u] = (time.time(), data, ctype)
+            _segbuf_trim()
+        return data, ctype
+    finally:
+        if leader:
+            with _SEGBUF_LOCK:
+                _SEGBUF_FLIGHT.pop(u, None)
+            ev.set()
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
@@ -1385,7 +1592,13 @@ def mpv_play(url, title=''):
                     #   display-vdrop    0.1s 步长 135 次、0.2s 碎步 2 次
                     # 运营商分片每段都带 DISCONTINUITY、时间戳断，默认同步会被音频时钟
                     # 反复纠正，碎步就是用户说的「不跟电视一样顺」；丢帧式同步把碎步抹平。
+                    # 2026-12-02 实测：加 --cache-pause-initial 反而更糟（开头出现 2 秒停顿、
+                    # 首帧从 3.0 秒拖到 3.3~5.9 秒），故不加，只保留同步方式。
                     args.append('--video-sync=display-vdrop')
+                    # seq=12：普通台也给一点缓冲（原来只有 4K 给）。上游偶尔要等半片写完
+                    # （外壳会把片拿全再发，最多等 1~2 秒），缓冲不够就会顶到播放头上。
+                    args.extend(['--cache=yes', '--cache-secs=15',
+                                 '--demuxer-readahead-secs=10', '--demuxer-max-bytes=128MiB'])
                 if os.environ.get('IPTV_MUTE') == '1':
                     # 快检 / 演练专用：窗口照起（能证明画面出来），但一点声音都不出
                     args.append('--mute=yes')
@@ -2265,8 +2478,20 @@ class Handler(BaseHTTPRequestHandler):
             if m and PROV.caps.get('variant'):
                 idx = int((q.get('i') or ['0'])[0] or 0)
                 body = PROV.live_variant(m.group(1), idx, host)
-                # seq=9 取消「摘最新一片」：实测短分片（4.979s/2.5MB）6 秒后取还是同样大小、
-                # 末尾 PTS 也不变，是运营商编码器真丢了 1 秒内容，不是半片；摘了只是多 6 秒延迟。
+                # seq=9 取消「摘最新一片」：那份判断当时错了（以为是编码器丢内容）。
+                # 2026-12-02 查清：运营商是先把地址挂进清单、文件还在写，早取就是半片。
+                # 现在改为「在这张清单里记住每片该多大」，交给 /seg 把片拿全，不再摘片不添延迟。
+                try:
+                    _seg_note_sizes(body)
+                except Exception:
+                    pass
+                # 再落后一片交给播放器（≈6 秒）：运营商是「先挂地址再写文件」，
+                # 最新那一片永远可能只写了一半；退一片就永远拿到写完的整片。
+                # 电视本身也有几秒延迟，用户感知不到；换来不再吃到半片。
+                try:
+                    body = _drop_newest_segment(body)
+                except Exception:
+                    pass
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
@@ -2275,12 +2500,57 @@ class Handler(BaseHTTPRequestHandler):
                 if not u:
                     self._send(400, 'bad seg')
                     return
-                # 2026-12-02 实测改口径：原来的取片是「整段下完再回」，2.9 MB 的 1080p 分片
-                # 首字节要等 1.07 秒（= 整段耗时），播放器只要慢半拍就一顿；
-                # 4K 分片近 30 MB 更明显。改为边下边发（首字节 0.1 秒级），
-                # provider 没实现 seg_stream 的线路自动退回老路径，不影响兼容。
-                fs = getattr(getattr(PROV, 'mod', None) or PROV, 'seg_stream', None)
+                # 2026-12-02 第三次改口径（前两次都只在「怎么发」上打转，方向错了）：
+                # 顿一下的真凶不是发送方式，是**运营商先把地址挂进清单、文件还在往里写**。
+                # 实测同一地址刚出现 2 504 348 字节（4.98 秒画面）、20 秒后变 3 005 180 字节
+                #（5.99 秒）——播放器清单一出就拉最新那片，拿到的正是半个片，少的约 1 秒，
+                # 表现就是每分钟定住一下。所以现在先把片拿全（短就等 0.4 秒重取）再整片发。
                 rng = (self.headers.get('Range') or '').strip() or None
+                k = self.path.partition('?')[0]
+                try:
+                    data, ctype = _seg_ready(u)
+                except Exception as e:
+                    log('整片取回失败，退回流式：%s' % e)
+                    data = None
+                if data:
+                    if k in _FETCH:
+                        _FETCH[k]['code'] = 200
+                    total = len(data)
+                    start, end, code = 0, total - 1, 200
+                    if rng:
+                        mm = re.match(r'bytes=(\d*)-(\d*)', rng)
+                        if mm:
+                            a, b = mm.group(1), mm.group(2)
+                            if a:
+                                start = int(a)
+                            if b:
+                                end = min(int(b), total - 1)
+                            elif not a:
+                                start = max(0, total - int(b or 0))
+                                end = total - 1
+                            code = 206
+                    if start > end or start >= total:
+                        self._send(416, b'')
+                        return
+                    chunk = data[start:end + 1]
+                    self.send_response(code)
+                    self.send_header('Content-Type', ctype or 'video/mp2t')
+                    self.send_header('Content-Length', str(len(chunk)))
+                    if code == 206:
+                        self.send_header('Content-Range',
+                                         'bytes %d-%d/%d' % (start, end, total))
+                    self.send_header('Accept-Ranges', 'bytes')
+                    self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    try:
+                        self.wfile.write(chunk)
+                    except Exception:
+                        pass
+                    return
+                # 整流这条路彻底拿不到（网络抽风）才退回流式边下边发：首字节快，但可能吃到半片
+                fs = getattr(getattr(PROV, 'mod', None) or PROV, 'seg_stream', None)
                 r = None
                 if callable(fs):
                     try:
