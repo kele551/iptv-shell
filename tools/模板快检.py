@@ -201,8 +201,57 @@ def _player_pids(tag):
         return []
 
 
+def _mpv_prop(tag, prop, timeout=2.0):
+    """从本次快检专用管道读一个 mpv 属性（读不到返回 None）。
+    2026-12-03 seq=14 起，换台可能复用同一个播放器窗口、参数在运行时就地改，
+    命令行里就没有降负参数了，得从管道里读实际生效值才判得准。"""
+    pipe = '\\\\.\\pipe\\' + tag
+    rid = int(time.time() * 1000) % 100000
+    try:
+        with open(pipe, 'r+b', buffering=0) as f:
+            f.write((json.dumps({'command': ['get_property', prop],
+                                 'request_id': rid}) + '\n').encode())
+            end = time.time() + timeout
+            buf = b''
+            while time.time() < end:
+                try:
+                    c = f.read(8192)
+                except Exception:
+                    c = b''
+                if c:
+                    buf += c
+                    for line in buf.split(b'\n'):
+                        if not line.strip():
+                            continue
+                        try:
+                            m = json.loads(line.decode('utf-8'))
+                        except Exception:
+                            continue
+                        if m.get('request_id') != rid:
+                            continue
+                        if m.get('error') != 'success':
+                            return None
+                        return m.get('data')
+                time.sleep(0.03)
+    except Exception:
+        return None
+    return None
+
+
+def _mpv_light_runtime(tag):
+    """运行时实际生效的 4K 轻量档（vo=gpu + spline36 + error-diffusion）。"""
+    vo = _mpv_prop(tag, 'options/vo')
+    if isinstance(vo, list) and vo and isinstance(vo[0], dict):
+        vo = vo[0].get('name')
+    elif isinstance(vo, dict):
+        vo = vo.get('name')
+    scale = _mpv_prop(tag, 'options/scale')
+    dither = _mpv_prop(tag, 'options/dither')
+    return (str(vo).lower() == 'gpu' and str(scale) == 'spline36'
+            and str(dither) == 'error-diffusion')
+
+
 def _player_cmdlines(tag):
-    """列出本次快检标记播放器的命令行 —— 用来验证 4K 降负参数真的下发到播放器。"""
     ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -match"
           " 'mpv|Yaoplayer' -and $_.CommandLine -like '*%s*' }"
           " | Select-Object -ExpandProperty CommandLine") % tag
@@ -354,6 +403,7 @@ def main():
     tag = 'iptv-check-%d' % port      # 本次快检专用标记（管道名 + 进程命令行都带它）
     env = dict(os.environ)
     env['IPTV_MUTE'] = '1'   # 快检会真起播放器窗口（要证明画面出来），默认静音别吵到人
+    env['IPTV_NO_PAGE_EXIT'] = '1'   # 2026-12-03：快检测「关页面退出」另测；长跑期间别把被测进程判死
     if cfg_file:
         # 用临时配置跑：端口、管道都换成本次专用的，绝不去抢用户正在用的那个外壳
         try:
@@ -798,17 +848,23 @@ def main():
                     before4 = set(_player_pids(tag))
                     get(base + '/play?u=/ch/%s.m3u8&t=%s'
                         % (k4['code'], urllib.parse.quote(k4name)))
-                    time.sleep(3)
+                    time.sleep(4)
                     cmds = _player_cmdlines(tag)
                     has_low = ('hwdec=d3d11va' in cmds
                                and 'hdr-compute-peak=no' in cmds
                                and 'video-sync=audio' in cmds)
+                    # seq=14 起：换台复用同一个窗口时参数是运行时套的，命令行里不会有，
+                    # 得从播放器管道读实际生效值 —— 两样有一样就算过（不是放宽，是判据跟着改法走）。
+                    rt = False if has_low else _mpv_light_runtime(tag)
                     if has_low:
                         say(True, '4K台下发降负参数',
                             '%s：纯硬解+关HDR峰值检测+轻同步已下发' % k4name[:16])
+                    elif rt:
+                        say(True, '4K台下发降负参数',
+                            '%s：同窗口换台，运行时已套上 vo=gpu/spline36/error-diffusion' % k4name[:16])
                     else:
                         say(False, '4K台没下发降负参数',
-                            '%s：命令行里没找到降负参数，4K 可能仍卡' % k4name[:16])
+                            '%s：命令行与运行时都没看到降负参数，4K 可能仍卡' % k4name[:16])
                     _kill_pids([x for x in _player_pids(tag) if x not in before4])
                 _kill_pids(new)
             else:

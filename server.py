@@ -581,6 +581,17 @@ def render_index(host):
              'fix();new MutationObserver(fix).observe(document.body,{childList:true,subtree:true});'
              '})();</script>')
     html = html.replace('</body>', plfix + '</body>', 1)
+    # seq=15：页面心跳 + 关页面通知。后台超时退出看服务端 page_exit_seconds；
+    # 关页面时用 sendBeacon 立刻告诉后台，几秒就能退（不用等超时）。
+    beat = ('<script>(function(){'
+            'function ping(){try{fetch("/api/ping",{cache:"no-store"}).catch(function(){});}catch(e){}}'
+            'ping();setInterval(ping,20000);'
+            'document.addEventListener("visibilitychange",function(){if(!document.hidden)ping();});'
+            'function bye(){try{navigator.sendBeacon("/api/bye","1");}catch(e){}}'
+            'window.addEventListener("pagehide",bye);'
+            'window.addEventListener("beforeunload",bye);'
+            '})();</script>')
+    html = html.replace('</body>', beat + '</body>', 1)
     # 「直播 / 点播」两个页签永远都在：没有点播数据的线路进去显示空态提示，不留死角也不藏页签
     return html.replace('__TITLE__', PROV.title).replace('__SUB__', PROV.sub)
 
@@ -1060,6 +1071,72 @@ def _switch_profile(lowcost):
         time.sleep(0.25)
         _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
     return False
+# ---- 页面心跳：关掉页面后台自动退出（seq=15，2026-12-03 用户定）-----------------
+# 用户原话「加入关闭页面，后台就退出系统」。口气定死三条：
+#   ① 页面每 20 秒打一次 /api/ping；关页面/刷新时用 sendBeacon 发 /api/bye（最快几秒就退）。
+#   ② **播放器窗口还在放就先不退**：很多人把网页当遥控器，关掉页面继续看电视，
+#      一刀切退出会把人正在看的画面掐掉。播放器关了、页面也没了，才退。
+#   ③ 退出前先关自己开的播放器，再调 _report.shutdown()（规则：自己 os._exit 前必须收掉上报）。
+# 超时时长 config.json 里 "page_exit_seconds" 可改，写 0 = 关掉这个功能。
+_PAGE = {'last': 0.0, 'seen': False, 'bye': 0.0}
+
+
+def _page_exit_seconds():
+    # 快检 / 诊断 / 演练要长时间盯服务，设 IPTV_NO_PAGE_EXIT=1 就关掉这套自动退出，
+    # 否则「没人开页面」会把正在被测的进程判死（不是放宽功能，是给测试一个开关）。
+    if os.environ.get('IPTV_NO_PAGE_EXIT') == '1':
+        return 0
+    try:
+        v = int(CFG.get('page_exit_seconds', 120))
+    except Exception:
+        v = 120
+    return max(0, v)
+
+
+def _page_ping():
+    # 页面还活着，就把「关页面信号」清掉：否则关过页、后来又重新打开，
+    # 一停播放器就会按旧的 bye 时间把人正看着的页面也退掉。
+    _PAGE['last'] = time.time()
+    _PAGE['seen'] = True
+    _PAGE['bye'] = 0.0
+
+
+def _page_bye():
+    _PAGE['last'] = time.time()
+    _PAGE['seen'] = True
+    _PAGE['bye'] = time.time()
+
+
+def _exit_no_page(reason):
+    log('页面都关了，后台退出：%s' % reason)
+    try:
+        _kill_ours()               # 不留孤儿播放器窗口
+    except Exception:
+        pass
+    try:
+        _report.shutdown()
+    except Exception:
+        pass
+    os._exit(0)
+
+
+def _page_watch_loop():
+    """每 3 秒看一眼：页面没了、播放器也关了 → 退出。"""
+    while True:
+        try:
+            secs = _page_exit_seconds()
+            if secs and _PAGE['seen']:
+                now = time.time()
+                if _PAGE['bye'] and now - _PAGE['bye'] > 3:
+                    if not _ours_alive():
+                        _exit_no_page('收到关页面信号')
+                elif now - _PAGE['last'] > secs and not _ours_alive():
+                    _exit_no_page('%d 秒没收到页面心跳' % int(now - _PAGE['last']))
+        except Exception:
+            pass
+        time.sleep(1)   # 1 秒一看：关页面后基本一两秒就退，别让用户觉得「点了没反应」
+
+
 # 播放流畅度采样状态（2026-11-30）：只在 mpv 系有 IPC 时填，VLC/PotPlayer 永远为空
 _QLOCK = threading.Lock()
 _QUALITY = {'last': None, 'samples': 0, 'title': '', 'at': 0.0, 'kind': '', 'gen': 0,
@@ -2652,6 +2729,28 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+    def do_POST(self):
+        """页面关闭时 navigator.sendBeacon 只能用 POST，所以这两条得单独收一下。"""
+        path = self.path.partition('?')[0]
+        try:
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                if 0 < n < 4096:
+                    self.rfile.read(n)          # beacon 的 body 是 "1"，读掉免得连接脏
+            except Exception:
+                pass
+            if path == '/api/bye':
+                _page_bye()
+                self._json({'ok': True})
+                return
+            if path == '/api/ping':
+                _page_ping()
+                self._json({'ok': True, 'exit_after': _page_exit_seconds()})
+                return
+            self._send(404, 'not found')
+        except Exception:
+            pass
+
     def do_GET(self):
         host = host_of(self.headers.get('Host'))
         path, _, qs = self.path.partition('?')
@@ -2677,6 +2776,17 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == '/api/update.json':
                 self._json(update_info(), indent=2)
+                return
+
+            # seq=15：页面心跳（关掉页面后台自动退出，页面脚本每 20 秒打一次）
+            if path == '/api/ping':
+                _page_ping()
+                self._json({'ok': True, 'exit_after': _page_exit_seconds()})
+                return
+
+            if path == '/api/bye':
+                _page_bye()
+                self._json({'ok': True})
                 return
 
             if path == '/api/player.json':
@@ -3218,6 +3328,7 @@ def main():
         ensure_epg(force=True)
     threading.Thread(target=_background, daemon=True).start()
     threading.Thread(target=_health_loop, daemon=True).start()   # 全量可播性巡检（低并发）
+    threading.Thread(target=_page_watch_loop, daemon=True).start()   # 页面关了自动退出（seq=15）
 
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
     log('外壳已启动：版本=%s  线路=%s  端口=%d  频道=%d  点播=%s'

@@ -252,7 +252,7 @@ def check_diag_play():
     except Exception as e:
         add(False, "播放失败记进诊断", "写临时配置失败：%r" % e)
         return
-    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1")
+    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1", IPTV_NO_PAGE_EXIT="1")
     proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port),
                              "--provider", "mock"], cwd=PROJ, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -558,7 +558,7 @@ def check_update_hint():
     h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=upd)
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", uport), h)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1",
+    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1", IPTV_NO_PAGE_EXIT="1",
                IPTV_UPDATE_BASE="http://127.0.0.1:%d" % uport)
     proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port),
                              "--provider", "mock"], cwd=PROJ, env=env,
@@ -602,6 +602,64 @@ def check_update_hint():
             except Exception:
                 pass
 
+def check_page_exit():
+    """关掉页面后台要自己退（2026-12-03 用户要求「关闭页面，后台就退出系统」）。
+    这里把超时压到 4 秒真跑一遍：页面打过心跳后不再打 → 进程必须在 15 秒内消失；
+    顺带确认首页带了心跳脚本（/api/ping + sendBeacon）。播放器还在放时不许退，这条另测。"""
+    port = free_port()
+    tmp = os.environ.get("TEMP") or "/tmp"
+    cache = os.path.join(tmp, "iptv_pe_cache_%d" % port)
+    cfgp = os.path.join(tmp, "iptv_pe_cfg_%d.json" % port)
+    try:
+        c = dict(cfg())
+        c.update({"port": port, "provider": "mock", "cache_dir": cache,
+                  "mpv_pipe": "\\\\.\\pipe\\iptv-pe-%d" % port, "page_exit_seconds": 4})
+        with open(cfgp, "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
+    except Exception as e:
+        add(False, "关页面后台退出", "写临时配置失败：%r" % e)
+        return
+    # 这一项**故意不**带 IPTV_NO_PAGE_EXIT：就是要真验它会不会自己退
+    env = dict(os.environ, IPTV_CONFIG=cfgp, IPTV_MUTE="1")
+    proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port),
+                             "--provider", "mock"], cwd=PROJ, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = "http://127.0.0.1:%d" % port
+    try:
+        for _ in range(40):
+            try:
+                urllib.request.urlopen(base + "/status", timeout=2).read()
+                break
+            except Exception:
+                time.sleep(0.3)
+        html = urllib.request.urlopen(base + "/", timeout=10).read().decode("utf-8", "replace")
+        has_js = "/api/ping" in html and "sendBeacon" in html and "/api/bye" in html
+        urllib.request.urlopen(base + "/api/ping", timeout=5).read()
+        t0 = time.time()
+        while time.time() - t0 < 16 and proc.poll() is None:
+            time.sleep(0.5)
+        gone = proc.poll() is not None
+        add(bool(has_js) and gone, "关页面后台退出",
+            "首页带心跳脚本=%s；%d 秒没心跳后进程%s" % (has_js, 4, "已退出" if gone else "仍在跑（不该）"))
+    except Exception as e:
+        add(False, "关页面后台退出", repr(e)[:160])
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except Exception:
+                proc.kill()
+        for d0 in (cache, cfgp):
+            try:
+                if os.path.isdir(d0):
+                    shutil.rmtree(d0, ignore_errors=True)
+                elif os.path.isfile(d0):
+                    os.remove(d0)
+            except Exception:
+                pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true")
@@ -617,6 +675,7 @@ def main():
     check_player_pick()
     check_diag_play()
     check_update_hint()
+    check_page_exit()
     if not a.no_ui:
         check_ui()
     check_upgrade()
