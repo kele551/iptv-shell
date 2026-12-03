@@ -929,7 +929,7 @@ _mpv = {'url': '', 'pid': 0, 'exe': '', 'lowcost': False}
 _PROFILE_KEYS = ('vo', 'scale', 'cscale', 'dscale', 'scale-antiring', 'dscale-antiring',
                  'correct-downscaling', 'linear-downscaling', 'sigmoid-upscaling', 'deband', 'dither',
                  'tone-mapping', 'hdr-compute-peak', 'hwdec', 'vf', 'glsl-shaders',
-                 'demuxer-max-bytes', 'demuxer-readahead-secs')
+                 'demuxer-max-bytes', 'demuxer-readahead-secs', 'deinterlace')
 # 2026-12-03 实测两个关键点（都踩过一次）：
 # 1) vo 必须**第一个**改：用户配置里有一组 profile-cond 绑定 current_vo == "gpu-next"，
 #    在 gpu-next 下先写 tone-mapping=bt.2390 会立刻触发那组条件、把色调映射改成 st2094-40
@@ -943,18 +943,82 @@ _LIGHT_OPTS = {
     'deband': False, 'dither': 'error-diffusion',
     'tone-mapping': 'bt.2390', 'hdr-compute-peak': False,
     'hwdec': 'd3d11va', 'vf': '', 'glsl-shaders': '',
+    # 4K 是逐行 50p，绝不能跟着普通台开反交错 —— 开了会变 100 帧、核显直接顶不住（实测）
+    'deinterlace': 'no',
     'demuxer-max-bytes': 512 * 1024 * 1024, 'demuxer-readahead-secs': 20,
 }
 _WAVE1 = {k: v for k, v in _LIGHT_OPTS.items()
           if k in ('tone-mapping', 'hdr-compute-peak', 'dither', 'deband', 'hwdec',
-                   'vf', 'glsl-shaders', 'demuxer-max-bytes', 'demuxer-readahead-secs')}
+                   'vf', 'glsl-shaders', 'demuxer-max-bytes', 'demuxer-readahead-secs',
+                   'deinterlace')}
 _WAVE2 = {k: v for k, v in _LIGHT_OPTS.items()
           if k in ('scale', 'cscale', 'dscale', 'scale-antiring', 'dscale-antiring',
                    'correct-downscaling', 'linear-downscaling', 'sigmoid-upscaling')}
 # 校验用：套完必须真的变成这几个值，变不了就老实重开窗口（宁可慢一次，不许糊卡）
 _LIGHT_EXPECT = {'vo': 'gpu', 'scale': 'spline36', 'dither': 'error-diffusion',
-                 'tone-mapping': 'bt.2390'}
+                 'tone-mapping': 'bt.2390', 'deinterlace': 'no'}
 _MPV_SNAP = {}
+
+
+def _light_guard():
+    """4K 播放期间的轻量参数看门狗（seq=17）。
+    实测：参数套上后，片子中途一变（HDR profile 重新评估 / 换片残留）`scale` 会被冲回 lanczos，
+    卡感立刻回来。所以 4K 在放的时候每 2 秒核一次，谁被冲掉就把谁补回去。"""
+    while _mpv.get('lowcost'):
+        time.sleep(2.0)
+        if not _mpv.get('lowcost') or not _ours_alive():
+            return
+        bad = []
+        for k, want in _LIGHT_EXPECT.items():
+            if _norm(_mpv_get_prop('options/' + k)) != _norm(want):
+                bad.append(k)
+        if not bad:
+            continue
+        log('诊断：4K 参数被冲回（%s），补上' % '、'.join(bad))
+        if 'scale' in bad:
+            _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
+        for k in bad:
+            if k in _WAVE2:
+                continue
+            _mpv_pipe_cmd({'command': ['set_property', k, _prop_val(_LIGHT_OPTS[k])]})
+        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+
+
+def _start_light_guard():
+    if getattr(_start_light_guard, 'running', False):
+        return
+    _start_light_guard.running = True
+    threading.Thread(target=_light_guard, daemon=True).start()
+
+
+def _enforce_light(timeout=6.0):
+    """4K 起播后「加固」轻量参数（seq=17）。
+    为什么不能只靠命令行：用户 mpv.conf 里有多组 profile-cond，片子一加载就会重算，
+    实测把 `scale` 冲回 `lanczos`（4K 每秒丢 27 帧，用户就是这时候说「还是卡」）；
+    `tone-mapping` 有时也会被换成 st2094-40。命令行挡不住，只能在画面出来后用 IPC 改。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        w = _mpv_get_prop('video-params/w')
+        if w and int(w) >= 3800:
+            break
+        time.sleep(0.1)
+    for _ in range(3):
+        _mpv_pipe_cmd({'command': ['set_property', 'vo', _LIGHT_OPTS['vo']]})
+        _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE1.items()])
+        _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
+        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+        time.sleep(0.45)
+        bad = []
+        for k, want in _LIGHT_EXPECT.items():
+            got = _mpv_get_prop('options/' + k)
+            if _norm(got) != _norm(want):
+                bad.append('%s=%s(要%s)' % (k, _norm(got), _norm(want)))
+        if not bad:
+            log('诊断：4K 参数加固完成（vo=gpu/scale=spline36/tone=bt.2390）')
+            return True
+        log('诊断：4K 参数没站住（%s），再加固一次' % '、'.join(bad))
+    log('诊断：4K 参数加固失败，画面可能仍偏卡（用户 mpv.conf 的条件组太强）')
+    return False
 
 
 def _wait_new_file(lowcost, timeout=1.0):
@@ -1025,7 +1089,7 @@ def _switch_profile(lowcost):
                 time.sleep(0.05)
             cmds += [{'command': ['set_property', k, _prop_val(v)]}
                      for k, v in _MPV_SNAP.items() if k != 'vo']
-            cmds.append({'command': ['set_property', 'video-sync', 'display-vdrop']})
+            cmds.append({'command': ['set_property', 'video-sync', 'display-resample']})
             _mpv_pipe_cmds(cmds)
             ok = True
             for k, want in (('vo', _MPV_SNAP.get('vo')), ('scale', _MPV_SNAP.get('scale')),
@@ -1044,9 +1108,11 @@ def _switch_profile(lowcost):
             # 这套轻量参数是「带命令行重开」时套上的，没记下用户原值 → 还原不了，
             # 交给调用方重开窗口把用户自己的配置拿回来（宁可慢一次，不能让人一直看降级画面）
             return False
-        cmds.append({'command': ['set_property', 'video-sync', 'display-vdrop']})
-        _mpv_pipe_cmds(cmds)
-        return True
+        # 没记下用户原参数（窗口是 4K 轻量档起的 / 之前没抓到快照）：光改同步不够，
+        # hwdec、反交错、缩放还停在 4K 那套，普通台照样卡（2026-12-03 实测：切回 CCTV-1
+        # 还是零拷贝解码+不反交错，15 秒丢 53 帧）。统一退回重开窗口，用命令行把普通台
+        # 那套参数带回来 —— 宁可慢一次，不许让人看卡画面。
+        return False
     # 进 4K 分两波套，顺序是踩出来的：
     #   第一波（渲染器 + 色调映射 + 抖动 + 硬解 + 缓冲）——这一波会触发用户配置里的条件组重算；
     #   等它算完再套第二波（缩放/降采样）——缩放不在任何条件组的判定里，放最后才不会被冲回 lanczos。
@@ -2029,6 +2095,10 @@ def mpv_play(url, title=''):
                             _mpv['url'] = url
                             _mpv['lowcost'] = lowcost
                             _watch_quality(_mpv.get('pid'), title, kind)   # 换台重开一轮流畅度采样
+                            if lowcost:
+                                # 进 4K 后再加固一次：新片加载时条件组会再算，参数会被冲回去
+                                threading.Thread(target=_enforce_light, daemon=True).start()
+                                _start_light_guard()
                             return True, ''
                     else:
                         if title:
@@ -2056,7 +2126,19 @@ def mpv_play(url, title=''):
                     # 反复纠正，碎步就是用户说的「不跟电视一样顺」；丢帧式同步把碎步抹平。
                     # 2026-12-02 实测：加 --cache-pause-initial 反而更糟（开头出现 2 秒停顿、
                     # 首帧从 3.0 秒拖到 3.3~5.9 秒），故不加，只保留同步方式。
-                    args.append('--video-sync=display-vdrop')
+                    # seq=18（2026-12-03，照开源社区做法改）：
+                    #   ① 运营商的高清台大量是 1080i50（隔行），mpv 默认不反交错 → 出来的就是
+                    #      「25 帧一串一顿」，用户说「不像电视」。社区（ynoTV / mpv 配置库）一致用
+                    #      deinterlace=auto，隔行片子自动上 bwdif → 变 50 帧逐行，才是电视那种顺。
+                    #   ② 同步从 display-vdrop 换成 display-resample：vdrop 是「不够就丢帧」，
+                    #      25 帧喂 60Hz 显示器本身就有 2.4 个刷新周期的不均匀节拍（抖）；
+                    #      display-resample 按显示器时钟重采样，节拍均匀，社区公认最顺。
+                    #   ③ 2026-12-03 实测（CCTV-1，真机）：硬件零拷贝解码（d3d11va）+ 1080i50 时
+                    #      播放器根本顶不到 50 帧（estimated-vf-fps 33、每秒丢 11 帧），换成
+                    #      hwdec=auto-copy 后立刻 50.0 帧、丢帧 1 且不再增长 —— 这就是「卡」的根。
+                    #      拷贝式解码多一次回拷，但 1080p 完全吃得住，换来电视一样的 50 帧。
+                    args.extend(['--video-sync=display-resample', '--deinterlace=yes',
+                                 '--hwdec=auto-copy'])
                     # seq=12：普通台也给一点缓冲（原来只有 4K 给）。上游偶尔要等半片写完
                     # （外壳会把片拿全再发，最多等 1~2 秒），缓冲不够就会顶到播放头上。
                     args.extend(['--cache=yes', '--cache-secs=15',
@@ -2096,6 +2178,11 @@ def mpv_play(url, title=''):
                         # 切回普通台时好老实重开一次（_switch_profile 会返回 False）
                         _MPV_SNAP.clear()
                         _mpv['lowcost'] = True
+                        # seq=17：命令行参数挡不住用户 mpv.conf 里的 profile-cond —— 片子一加载，
+                        # 条件组就把 scale 冲回 lanczos（实测 4K 每秒丢 27 帧就是这么来的）。
+                        # 所以画面出来后再用 IPC 硬改一遍并回读校验。
+                        threading.Thread(target=_enforce_light, daemon=True).start()
+                        _start_light_guard()
             else:
                 # VLC / PotPlayer 等：先关掉自己上次开的，再开新的，永远只一个（无 IPC，不采样）
                 _kill_ours()
