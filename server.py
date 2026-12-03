@@ -1069,6 +1069,9 @@ def _norm(v):
     和写入的字符串比不了，统一成字符串再比，否则校验永远不过、白白重开窗口。"""
     if isinstance(v, dict):
         return str(v.get('name') or '')
+    if isinstance(v, bool):
+        # deinterlace / deband 这类开关回读是 True/False，写入的是 yes/no，不归一就永远判「没站住」
+        return 'yes' if v else 'no'
     if isinstance(v, list):
         # vo / hwdec 回读有时是「装着一个 {name,...} 的列表」，取名字；纯字符串列表就拼起来
         if v and isinstance(v[0], dict):
