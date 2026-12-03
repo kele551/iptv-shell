@@ -14,6 +14,7 @@
   ],
   "mpv_pipe": "\\\\.\\pipe\\iptv-shell",
   "cache_dir": "%LOCALAPPDATA%\\IPTV外壳",
+  "rec_dir": "",
   "m3u_path": "",
   "xmltv_path": "",
   "vod_m3u": ""

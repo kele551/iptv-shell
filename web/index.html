@@ -19,22 +19,34 @@ html{color-scheme:dark;background:var(--bg)}
 body{background:var(--bg);color:var(--ink);font:var(--fs-base)/var(--lh-base) "Manrope","Geist","Microsoft YaHei","PingFang SC",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
 button,input,textarea{font-family:inherit}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-header{display:flex;align-items:center;gap:var(--sp-300);padding:var(--sp-200) var(--sp-300);background:var(--bg-1);border-bottom:1px solid var(--line);position:relative;z-index:5;box-shadow:0 10px 28px rgba(0,0,0,.26)}
-h1{font-size:var(--fs-xl);line-height:var(--lh-xl);font-weight:600;letter-spacing:0}
-h1 i{color:var(--blue);font-style:normal;font-weight:400}
-.badge{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-3)}
-.tabs{display:flex;gap:var(--sp-50);margin-left:auto;background:var(--bg);padding:var(--sp-50);border-radius:var(--r-full);border:1px solid var(--line);box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
-.tab{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:500;display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:var(--sp-100) var(--sp-300);border-radius:var(--r-full);cursor:pointer;color:var(--ink-3);transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease)}
+header{display:flex;align-items:center;gap:var(--sp-200);padding:0 var(--sp-200);height:56px;background:var(--bg-1);border-bottom:1px solid var(--line-soft);position:relative;z-index:5}
+h1{font-size:var(--fs-lg);line-height:var(--lh-lg);font-weight:600;letter-spacing:0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+h1 i{color:var(--ink-4);font-style:normal;font-weight:400;font-size:var(--fs-sm)}
+.badge{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--green-2);display:inline-block}
+.tabs{display:flex;gap:2px;margin-left:auto;background:var(--bg-1);padding:3px;border-radius:var(--r-md);flex:0 0 auto}
+.tab{font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:500;display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:0 var(--sp-200);border-radius:6px;cursor:pointer;color:var(--ink-3);white-space:nowrap;transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
 .tab:hover{background:var(--bg-2);color:var(--ink)}
 .tab:active{transform:scale(.98)}
-.tab.on{background:var(--blue-cta);color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.38)}
+.tab.on{background:var(--blue-cta);color:#fff}
+/* 2026-12-03 顶栏重排：原来五个文字徽章没写 nowrap，窗口一窄每个中文字都竖排成一列。
+   现在收成一条工具栏：真按钮、强制单行、统一 32px 高、组内细分隔线；窄窗口整条降到第二行。 */
+h1{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tools{display:flex;align-items:center;gap:2px;flex:0 0 auto}
+.tbtn{appearance:none;border:0;background:transparent;color:var(--ink-3);font-family:inherit;font-size:var(--fs-sm);line-height:var(--lh-sm);font-weight:500;height:30px;padding:0 9px;border-radius:6px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform 150ms var(--ease)}
+@media (hover:hover){.tbtn:hover{background:var(--bg-2);color:var(--ink)}}
+.tbtn:active{transform:scale(.96)}
+.tbtn.rec{color:#d97878}
+.tbtn.on{background:var(--blue-cta);color:#fff}
+.tbtn.rec.on{background:var(--red);color:#fff}
+.tsep{width:1px;height:14px;background:var(--line);flex:none;margin:0 4px}
+.agent .mini{display:none}
 main{flex:1;display:flex;min-height:0}
-aside{width:212px;flex:none;background:var(--bg-1);border-right:1px solid var(--line);overflow:auto;padding:var(--sp-100) var(--sp-75)}
-.sect{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);letter-spacing:1px;margin:var(--sp-200) var(--sp-75) var(--sp-75)}
-.cat{font-size:var(--fs-sm);line-height:var(--lh-sm);padding:var(--sp-100);border-radius:var(--r-md);cursor:pointer;color:var(--ink-3);display:flex;justify-content:space-between;gap:var(--sp-75);transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease)}
+aside{width:200px;flex:none;background:var(--bg-1);border-right:1px solid var(--line-soft);overflow:auto;padding:var(--sp-100) var(--sp-75)}
+.sect{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);letter-spacing:0;margin:var(--sp-200) var(--sp-75) var(--sp-50)}
+.cat{font-size:var(--fs-sm);line-height:var(--lh-sm);height:34px;padding:0 var(--sp-100);border-radius:6px;cursor:pointer;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:var(--sp-75);transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
 .cat:hover{background:var(--bg-2);color:var(--ink)}
-.cat:active{transform:scale(.98)}
-.cat.on{background:var(--blue-deep);color:#fff}
+.cat.on{background:var(--bg-3);color:var(--ink);font-weight:500}
 .cat em{font-style:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cat b{font-weight:400;font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4)}
 .cat.on b,.cat.par.on b,.cat.sub.on b{color:#d7e6ff}
@@ -44,23 +56,24 @@ input{flex:1;max-width:440px;background:var(--bg);border:1px solid var(--bg-3);b
 input:focus{border-color:var(--blue)}
 .hint{color:var(--ink-4);font-size:var(--fs-xs);line-height:var(--lh-xs)}
 .list{flex:1;overflow:auto;padding:var(--sp-100) var(--sp-200) var(--sp-800)}
-.row{display:flex;align-items:center;gap:var(--sp-200);padding:var(--sp-100) var(--sp-200);margin-bottom:var(--sp-75);border-radius:var(--r-lg);cursor:pointer;background:var(--bg-1);border:1px solid var(--line-soft);content-visibility:auto;contain-intrinsic-size:auto 64px;transition:background-color var(--dur) var(--ease),border-color var(--dur) var(--ease),transform var(--dur) var(--ease)}
-.row:hover{background:var(--bg-2);border-color:var(--blue-deep);transform:translateY(-1px);box-shadow:0 6px 18px rgba(0,0,0,.28)}
-.row:active{transform:scale(.98)}
-.row .num{width:40px;flex:none;color:var(--blue);font-weight:600;font-variant-numeric:tabular-nums;font-size:var(--fs-xs);line-height:var(--lh-xs);text-align:center;background:var(--bg);border:1px solid var(--bg-3);border-radius:var(--r-sm);padding:2px 0}
+.row{display:flex;align-items:center;gap:var(--sp-100);padding:10px var(--sp-100);margin-bottom:0;border-radius:0;cursor:pointer;background:transparent;border-bottom:1px solid var(--line-soft);content-visibility:auto;contain-intrinsic-size:auto 64px;transition:background-color var(--dur) var(--ease)}
+.row:hover{background:var(--bg-1)}
+.row .num{width:30px;flex:none;color:var(--ink-4);font-weight:500;font-variant-numeric:tabular-nums;font-size:var(--fs-xs);line-height:var(--lh-xs);text-align:center}
 .row .main{min-width:0;flex:1}
 .row .n{font-size:var(--fs-base);line-height:var(--lh-base);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.row .s{font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:var(--sp-50)}
-.row .side{flex:none;text-align:right;font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3);min-width:84px}
-.row .nx{flex:none;width:300px;min-width:0;padding-left:var(--sp-75)}
-.row .nx .k{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4)}
-.row .nx .v{font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--green);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:var(--sp-50)}
-.row .nx .t{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--green-2);font-variant-numeric:tabular-nums;margin-top:var(--sp-50)}
-.row .star{flex:none;width:24px;text-align:center;color:var(--bg-3);font-size:var(--fs-base);line-height:var(--lh-base);transition:color var(--dur) var(--ease),transform var(--dur) var(--ease)}
-.row .star:hover{transform:scale(1.12)}
-.row .star.on{color:var(--amber)}
-.bar2{height:3px;width:220px;max-width:45%;background:var(--bg-3);border-radius:2px;margin-top:var(--sp-75);overflow:hidden}
-.bar2 i{display:block;height:100%;background:var(--blue);width:0}
+.row .s{font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.row .side{flex:none;text-align:right;font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3);min-width:76px}
+.row .nx{flex:none;width:236px;min-width:0;padding-left:var(--sp-200);border-left:1px solid var(--line-soft)}
+.row .nx .k{font-size:11px;line-height:16px;color:var(--ink-4)}
+.row .nx .v{font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.row .nx .t{font-size:var(--fs-xs);line-height:var(--lh-xs);color:var(--ink-4);font-variant-numeric:tabular-nums;margin-top:2px}
+.row .star{flex:none;width:20px;text-align:center;color:var(--bg-3);font-size:var(--fs-base);line-height:var(--lh-base);opacity:.75;transition:color var(--dur) var(--ease),opacity var(--dur) var(--ease)}
+.row:hover .star{opacity:1}
+.row .star.on{color:var(--amber);opacity:1}
+.row .side div{font-size:var(--fs-xs)!important;color:var(--ink-4)!important}
+.row:hover .side div{color:var(--blue)!important}
+.bar2{height:2px;width:100%;max-width:280px;background:rgba(255,255,255,.08);border-radius:1px;margin-top:8px;overflow:hidden}
+.bar2 i{display:block;height:100%;background:var(--blue);opacity:.9;width:0}
 .empty{color:var(--ink-3);padding:var(--sp-400) var(--sp-200);font-size:var(--fs-sm);line-height:var(--lh-sm);border:1px solid var(--line);border-radius:var(--r-lg);margin:var(--sp-300);background:var(--bg-1)}
 .toast{position:fixed;left:50%;bottom:var(--sp-300);transform:translateX(-50%) translateY(8px);background:var(--blue-cta);color:#fff;padding:var(--sp-100) var(--sp-300);border-radius:var(--r-full);font-size:var(--fs-sm);line-height:var(--lh-sm);opacity:0;transition:opacity var(--dur) var(--ease),transform var(--dur) var(--ease);pointer-events:none}
 .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -142,14 +155,23 @@ input:focus{border-color:var(--blue)}
 .dlg .btn.ghost:hover{background:var(--bg-3)}
 .dlg .x2{position:absolute;right:var(--sp-200);top:var(--sp-100);color:var(--ink-2);font-size:var(--fs-2xl);line-height:var(--lh-2xl);cursor:pointer;z-index:4;transition:color var(--dur) var(--ease)}
 .dlg .x2:hover{color:#fff}
-.agent{margin-left:var(--sp-100);background:var(--bg-2);border:1px solid var(--bg-3);color:var(--blue);border-radius:var(--r-md);padding:var(--sp-75) var(--sp-100);font-size:var(--fs-xs);line-height:var(--lh-xs);cursor:pointer;white-space:nowrap;transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease),transform var(--dur) var(--ease)}
-.agent:hover{background:var(--bg-3);color:#fff}
-.agent:active{transform:scale(.98)}
+.agent{margin-left:0;background:transparent;border:1px solid var(--line);color:var(--ink-3);border-radius:var(--r-md);height:30px;padding:0 var(--sp-100);display:inline-flex;align-items:center;font-size:var(--fs-xs);line-height:var(--lh-xs);cursor:pointer;white-space:nowrap;transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
+.agent:hover{background:var(--bg-2);color:var(--ink)}
 .dlg .abox{width:min(760px,94vw);background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--r-xl);padding:var(--sp-300);position:relative}
 .dlg .abox h2{margin:0 0 var(--sp-75);font-size:var(--fs-xl);line-height:var(--lh-xl);color:var(--ink);font-weight:600}
 .dlg .abox p{margin:0 0 var(--sp-200);font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3)}
 .dlg .abox textarea{width:100%;height:220px;background:var(--bg-deep);color:var(--ink-2);border:1px solid var(--bg-3);border-radius:var(--r-md);padding:var(--sp-200);font-size:var(--fs-sm);line-height:var(--lh-sm);resize:vertical}
 .dlg .abox .acts{display:flex;gap:var(--sp-200);margin-top:var(--sp-200)}
+@media (max-width:1300px){
+  header{gap:var(--sp-200)}
+  #ver{display:none}
+  .agent .full{display:none}
+  .agent .mini{display:inline}
+}
+@media (max-width:1080px){
+  #st{display:none}
+  .tab{padding:var(--sp-75) var(--sp-200)}
+}
 @media (max-width:1240px){
   aside{width:172px}
   .row .nx{width:232px}
@@ -159,7 +181,8 @@ input:focus{border-color:var(--blue)}
 @media (max-width:980px){
   header{padding:var(--sp-100) var(--sp-200);gap:var(--sp-100);flex-wrap:wrap;align-items:center}
   h1{font-size:var(--fs-lg);line-height:var(--lh-lg)}
-  .badge{display:none}
+  #st,#ver{display:none}
+  .tools{order:9;flex:1 1 100%;justify-content:center;background:transparent;border:0;padding:0}
   .tab{padding:var(--sp-75) var(--sp-200);font-size:var(--fs-sm)}
   aside{width:138px}
   .cat{font-size:var(--fs-sm);padding:var(--sp-75)}
@@ -268,13 +291,16 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
   <h1>__TITLE__ <i>· __SUB__</i></h1>
   <div class="badge" id="st">连接中…</div>
   <div class="badge" id="ver" style="color:#4fbd86">界面 --</div>
-  <div class="badge" id="plBtn" role="button" tabindex="0" style="cursor:pointer" title="选这台电脑用哪个播放器放">播放器</div>
-<div class="badge rec" id="recBtn" role="button" tabindex="0" style="cursor:pointer" title="录当前频道（F9）">录制</div>
-<div class="badge" id="tsPause" role="button" tabindex="0" style="cursor:pointer" title="暂停 / 继续（P）">暂停</div>
-<div class="badge" id="tsBack" role="button" tabindex="0" style="cursor:pointer" title="往回退 30 秒（B）">后退30秒</div>
-<div class="badge" id="tsLive" role="button" tabindex="0" style="cursor:pointer" title="丢掉延时，回到直播（L）">回到直播</div>
+  <div class="tools" role="toolbar" aria-label="播放控制">
+    <button type="button" class="tbtn" id="plBtn" title="选这台电脑用哪个播放器放">播放器</button>
+    <span class="tsep" role="separator" aria-orientation="vertical"></span>
+    <button type="button" class="tbtn rec" id="recBtn" aria-pressed="false" title="录当前频道（F9）">录制</button>
+    <button type="button" class="tbtn" id="tsPause" aria-pressed="false" title="暂停 / 继续（P）">暂停</button>
+    <button type="button" class="tbtn" id="tsBack" title="往回退 30 秒（B）">后退30秒</button>
+    <button type="button" class="tbtn" id="tsLive" title="丢掉延时，回到直播（L）">回到直播</button>
+  </div>
   <div class="tabs"><div class="tab on" data-tab="live">直播</div><div class="tab" data-tab="vod">点播</div><div class="tab" data-tab="replay" id="tabReplay" style="display:none">回看</div></div>
-  <div class="agent" id="agentBtn">接线路？复制给智能体的一句话</div>
+  <div class="agent" id="agentBtn"><span class="full">接线路？复制给智能体的一句话</span><span class="mini">接线路</span></div>
 </header>
 <main>
   <aside id="cats"></aside>
@@ -365,7 +391,7 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
-let tab='live', cat='', live=null, vod=[], vodCats=[], seen=[], vodType='全部', vodTypes={};
+let tab='live', cat='@全部', live=null, vod=[], vodCats=[], seen=[], vodType='全部', vodTypes={};
 let rpDay=1, rpData=null, rpWant=null;
 let vodBands={}, vodBand='', vodFk=false, vodTags=[], vodSort='', vodTag='';
 let favLive=JSON.parse(localStorage.getItem('iptv.fav.live')||'[]');
@@ -873,7 +899,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
 async function loadTab(){
   if(tab==='live'){
     if(!live){live=await j('/api/live.json');}
-    $('st').textContent='直播 '+live.total+' 台 · 节目单更新 '+live.updated;
+    $('st').innerHTML='<i class="dot"></i>'+live.total+' 台';
   }else if(tab==='replay'){
     if(!rpData||rpData.day!==rpDay||rpData.error){await loadReplay();}
     else{drawCats();drawList();}
@@ -974,7 +1000,8 @@ loadChStat(); setInterval(loadChStat, 60000);
 var recOn=false, recSecs=0;
 function recLabel(){
   var b=$('recBtn'); if(!b) return;
-  b.className='badge rec'+(recOn?' on':'');
+  b.className='tbtn rec'+(recOn?' on':'');
+  b.setAttribute('aria-pressed', recOn?'true':'false');
   b.textContent=recOn?('● '+String(Math.floor(recSecs/60)).padStart(2,'0')+':'+String(recSecs%60).padStart(2,'0')):'录制';
 }
 async function recPoll(){
@@ -984,7 +1011,7 @@ async function recToggle(){
   if(recOn){ const d=await j('/api/rec/stop'); toast(d.msg||'已停'); setTimeout(recPoll,800); return; }
   if(!curCh){ toast('先选一个台再录', true); return; }
   const d=await j('/api/rec/start?code='+encodeURIComponent(curCh.code)+'&name='+encodeURIComponent(curCh.name||''));
-  toast(d.ok?('开始录制：'+(curCh.name||curCh.code)):('录不了：'+(d.msg||'')), !d.ok);
+  toast(d.ok?('开始录制：'+(curCh.name||curCh.code)+'　存到 '+(d.dir||'视频文件夹')):('录不了：'+(d.msg||'')), !d.ok);
   recPoll();
 }
 if($('recBtn')) $('recBtn').onclick=recToggle;
@@ -994,9 +1021,9 @@ recPoll(); setInterval(recPoll, 3000);
 var tsPaused=false, tsDelay=0;
 function fmtDelay(s){ s=Math.floor(s||0); return s>=60?(Math.floor(s/60)+'分'+(s%60?(s%60)+'秒':'')):(s+'秒'); }
 function tsLabel(){
-  var p=$('tsPause'); if(p){ p.textContent=tsPaused?'继续播':'暂停'; p.className='badge'+(tsPaused?' on':''); }
+  var p=$('tsPause'); if(p){ p.textContent=tsPaused?'继续播':'暂停'; p.className='tbtn'+(tsPaused?' on':''); p.setAttribute('aria-pressed', tsPaused?'true':'false'); }
   var b=$('tsBack'); if(b) b.textContent=tsDelay>0?('后退30秒 · 晚'+fmtDelay(tsDelay)):'后退30秒';
-  var l=$('tsLive'); if(l) l.className='badge'+(tsDelay>0?' on':'');
+  var l=$('tsLive'); if(l) l.className='tbtn'+(tsDelay>0?' on':'');
 }
 async function tsState(){
   try{ const d=await j('/api/ts/state'); tsPaused=!!d.paused; tsDelay=+d.delay||0; tsLabel(); }catch(e){}
@@ -1096,7 +1123,6 @@ async function plApply(exe){
   }catch(e){$('plTip').textContent='保存失败（外壳没在跑？）';}
 }
 $('plBtn').onclick=plOpen;
-$('plBtn').onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();plOpen();}};
 $('plClose').onclick=()=>$('plDlg').close();
 $('plList').onclick=e=>{
   const row=e.target.closest('.plRow');

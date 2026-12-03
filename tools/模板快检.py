@@ -746,6 +746,29 @@ def main():
                         print('  [skip] 这台电脑没找到播放器'
                               '（装上 mpv / Yaoplayer / VLC 任一，路径填进 config.json 的 mpv）')
 
+        # --- 录制落盘位置（2026-12-03 用户定）：录像就是给人看的视频，必须进系统
+        # 「视频」文件夹，不能藏在 AppData 里 —— 清 AppData / 重装跟着丢，用户也找不着。
+        try:
+            rst = safe_json(get(base + '/api/rec/status')[1]) or {}
+        except Exception:
+            rst = {}
+        rdir = str(rst.get('dir') or '')
+        try:
+            import winreg
+            _k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'Software\Microsoft\Windows\CurrentVersion'
+                                r'\Explorer\User Shell Folders')
+            try:
+                _vid = os.path.expandvars(str(winreg.QueryValueEx(_k, 'My Video')[0]))
+            finally:
+                _k.Close()
+        except Exception:
+            _vid = os.path.join(os.path.expanduser('~'), 'Videos')
+        say(bool(rdir) and os.path.isdir(rdir)
+            and os.path.normcase(rdir).startswith(os.path.normcase(_vid))
+            and os.path.basename(rdir.rstrip('\\/')) == 'IPTV录制',
+            '录制存到视频文件夹', rdir or '接口没给目录')
+
         # --- 点播放：接口回 ok 不算数，播放器进程必须真的起来
         # （历史坑：Yaoplayer 被当成 mpv 塞了 --input-ipc-server，静默退出，
         #   接口照样回 ok，用户看到的是「点了没反应」）

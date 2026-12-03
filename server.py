@@ -2295,11 +2295,50 @@ def _rec_safe(s):
     return re.sub(r'[\\/:*?"<>|\s]+', '_', str(s or '频道'))[:40]
 
 
+def _known_videos_dir():
+    """系统「视频」文件夹的真实位置（用户可能已经把它挪到别的盘）。
+
+    读注册表 User Shell Folders 的 My Video —— 这是资源管理器自己认的值，
+    比硬拼 %USERPROFILE%\\Videos 靠谱：本机这一项就指到 F:\\Videos。
+    """
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders')
+        try:
+            v, _ = winreg.QueryValueEx(k, 'My Video')
+        finally:
+            k.Close()
+        return os.path.expandvars(str(v))
+    except Exception:
+        return os.path.join(os.path.expanduser('~'), 'Videos')
+
+
+def _rec_dir():
+    """录制保存位置（seq=23 改）：默认放系统的「视频」文件夹，不再塞 AppData。
+
+    2026-12-03 用户定：录出来是给人看的视频文件，就该和其它视频放一起，
+    重装/清 AppData 也不该把录像带走。想换地方就在 config.json 写 rec_dir
+    （支持 %USERPROFILE% 这类环境变量）；写不出来就退回老位置，录制不能因此失败。
+    """
+    raw = str(CFG.get('rec_dir') or '').strip()
+    if raw:
+        d = os.path.expandvars(os.path.expanduser(raw))
+    else:
+        d = os.path.join(_known_videos_dir(), 'IPTV录制')
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        d = _local_dir('录制')
+    return d
+
+
 def _rec_status():
     with _REC_LOCK:
         it = dict(_REC)
     it['secs'] = round(max(0.0, time.time() - it['t0']), 1) if it.get('on') else 0.0
     it['mb'] = round((it.get('bytes') or 0) / 1048576.0, 1)
+    it['dir'] = os.path.dirname(it.get('path') or '') or _rec_dir()
     it.pop('stop', None)
     return it
 
@@ -2312,7 +2351,7 @@ def _rec_start(code, name=''):
             return False, '这条线路不支持录制（没有分片代理）'
         name = name or _name_of(code) or code
         fn = '%s_%s.ts' % (_rec_safe(name), time.strftime('%Y%m%d_%H%M%S'))
-        path = os.path.join(_local_dir('录制'), fn)
+        path = os.path.join(_rec_dir(), fn)
         _REC.update({'on': True, 'code': code, 'name': name, 'path': path, 'bytes': 0,
                      'segs': 0, 't0': time.time(), 'err': '', 'stop': False,
                      'max_min': int(CFG.get('rec_max_min') or 180)})
@@ -3714,7 +3753,8 @@ class Handler(BaseHTTPRequestHandler):
                 code = _norm_code(urllib.parse.unquote((q.get('code') or [''])[0]))
                 nm = urllib.parse.unquote((q.get('name') or [''])[0])
                 ok, msg = _rec_start(code, nm)
-                self._json({'ok': ok, 'msg': msg, 'file': msg if ok else ''})
+                self._json({'ok': ok, 'msg': msg, 'file': msg if ok else '',
+                            'dir': _rec_dir()})
                 return
 
             if path == '/api/rec/stop':
