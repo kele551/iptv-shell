@@ -34,7 +34,7 @@
 <a href="https://github.com/kele551/iptv-shell/issues"><img alt="Issues" src="https://img.shields.io/badge/%F0%9F%90%9E_%E5%8F%8D%E9%A6%88-%E6%8F%90Issue-0969da?style=flat-square&labelColor=3d4552"></a>
 <a href="#sponsor"><img alt="Sponsor" src="https://img.shields.io/badge/%E2%98%95_%E8%B5%9E%E8%B5%8F-%E8%AF%B7%E5%96%9D%E5%92%96%E5%95%A1-ff69b4?style=flat-square&labelColor=3d4552"></a>
 
-<p>📺 <b>IPTV 外壳</b>　·　<b>把你家的电视频道，搬到电脑上看</b></p>
+<p>📺 <b>IPTV 外壳</b>　·　<b>把电视频道搬到电脑上，像看电视一样的流畅！</b></p>
 
 <p>家里开通了 IPTV、或手上有能用的频道地址（m3u / xmltv 清单），它把频道整理成<b>直播台表 + 三色节目单 + 点播海报墙</b>，点一下交给你电脑上已装的 <b>mpv / VLC / PotPlayer</b> 播放。<br>
 <b>它本身不带任何频道，也不自带播放器。</b></p>
@@ -44,7 +44,9 @@
 
 # IPTV 外壳模板（通用版）
 
-**把你家的电视频道，搬到电脑上看。**
+**把你家的电视频道，搬到电脑上看 —— 像看电视一样的流畅！**
+
+> 产品第一原则：**流畅 > 清晰度 > 其他**。凡是会让画面顿、卡、丢帧的改动，一律不许交付。
 
 **怎么找它**：中文叫 **IPTV外壳**（也写作 IPTV 外壳），仓库名 `iptv-shell`；想找「电脑上看电视 / 看电视台 / 电视直播外壳」这类，也是它。
 
