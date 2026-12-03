@@ -65,6 +65,10 @@ input:focus{border-color:var(--blue)}
 .toast{position:fixed;left:50%;bottom:var(--sp-300);transform:translateX(-50%) translateY(8px);background:var(--blue-cta);color:#fff;padding:var(--sp-100) var(--sp-300);border-radius:var(--r-full);font-size:var(--fs-sm);line-height:var(--lh-sm);opacity:0;transition:opacity var(--dur) var(--ease),transform var(--dur) var(--ease);pointer-events:none}
 .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.err{background:var(--red)}
+.hb{display:inline-block;margin-left:6px;padding:0 6px;border-radius:var(--r-full);font-size:11px;line-height:16px;background:rgba(214,160,69,.16);color:#d8a24a;vertical-align:1px}
+.hb.bad{background:rgba(214,69,69,.18);color:#ef7d7d}
+.badge.rec{color:#ef7d7d}
+.badge.rec.on{color:#fff;background:var(--red);border-radius:var(--r-full);padding:0 8px}
 .epg{width:430px;flex:none;background:var(--bg-1);border-left:1px solid var(--line);display:none;flex-direction:column;min-height:0}
 .epg.on{display:flex}
 .epg .hd{display:flex;align-items:center;gap:var(--sp-75);padding:var(--sp-100) var(--sp-200);border-bottom:1px solid var(--line)}
@@ -264,6 +268,7 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
   <div class="badge" id="st">连接中…</div>
   <div class="badge" id="ver" style="color:#4fbd86">界面 --</div>
   <div class="badge" id="plBtn" role="button" tabindex="0" style="cursor:pointer" title="选这台电脑用哪个播放器放">播放器</div>
+<div class="badge rec" id="recBtn" role="button" tabindex="0" style="cursor:pointer" title="录当前频道（F9）">录制</div>
   <div class="tabs"><div class="tab on" data-tab="live">直播</div><div class="tab" data-tab="vod">点播</div><div class="tab" data-tab="replay" id="tabReplay" style="display:none">回看</div></div>
   <div class="agent" id="agentBtn">接线路？复制给智能体的一句话</div>
 </header>
@@ -478,6 +483,8 @@ function openReplay(code,name){
 }
 function play(path,title,key,kind){
   if(key){recent=recent.filter(r=>r.key!==key);recent.unshift({key,kind,title});save();}
+  const _c=(/^\/ch\/([^\/]+)\.m3u8/.exec(path||'')||[])[1];
+  if(_c){curCh={code:_c,name:title||''};}
   fetch('/play?u='+encodeURIComponent(path)+'&t='+encodeURIComponent(title||''))
    .then(r=>r.json()).then(d=>{
      if(d.ok){toast('正在播：'+title);return;}
@@ -691,7 +698,7 @@ function drawList(){
         +'<div class="num">'+esc(c.num)+'</div>'
         +'<div class="star'+(fav?' on':'')+'" data-f="live:'+c.code+'">'+(fav?'<svg class="ico"><use href="#i-star-on"/></svg>':'<svg class="ico"><use href="#i-star"/></svg>')+'</div>'
         +'<div class="main"><div class="n">'+esc(c.name)+'</div>'
-        +'<div class="s">'+(c.cur?esc(c.cur)+'　'+esc(c.cur_start||'')+'-'+esc(c.cur_end||''):'（暂无节目单）')+'</div>'+progress(c)+'</div>'
+        +'<div class="s">'+(c.cur?esc(c.cur)+'　'+esc(c.cur_start||'')+'-'+esc(c.cur_end||''):'（暂无节目单）')+hbOf(c.code)+'</div>'+progress(c)+'</div>'
         +'<div class="nx">'+(c.next
             ? '<div class="k">接下来</div><div class="v">'+esc(c.next)+'</div><div class="t">'+esc(c.next_start||'')+'</div>'
             : '<div class="k">接下来</div><div class="v" style="color:var(--ink-4)">暂无</div>')+'</div>'
@@ -945,6 +952,72 @@ $('aCopy').onclick=async()=>{
   toast(ok?'已复制，去粘给智能体':'没复制成，请手动全选（Ctrl+A）再 Ctrl+C');
 };
 loadTab();
+
+/* ---------- seq=22：健康度标记 / 录制 / 数字键直选 ---------- */
+var curCh=null, CHSTAT={};
+function hbOf(code){
+  var s=CHSTAT[code]; if(!s) return '';
+  if(s.level==='bad') return '<span class="hb bad" title="实测失败 '+(s.fail||0)+' 次，平均起播 '+(s.avg||0)+' 秒">易卡</span>';
+  if(s.level==='slow') return '<span class="hb" title="平均起播 '+(s.avg||0)+' 秒">慢</span>';
+  return '';
+}
+async function loadChStat(){
+  try{const d=await j('/api/chstat.json');CHSTAT=(d&&d.channels)||{};if(tab==='live')drawList();}catch(e){}
+}
+loadChStat(); setInterval(loadChStat, 60000);
+
+/* 录制：录的是本机代理出来的分片，原始 TS，不重编码、不多占一路带宽 */
+var recOn=false, recSecs=0;
+function recLabel(){
+  var b=$('recBtn'); if(!b) return;
+  b.className='badge rec'+(recOn?' on':'');
+  b.textContent=recOn?('● '+String(Math.floor(recSecs/60)).padStart(2,'0')+':'+String(recSecs%60).padStart(2,'0')):'录制';
+}
+async function recPoll(){
+  try{ const d=await j('/api/rec/status'); recOn=!!d.on; recSecs=Math.floor(d.secs||0); recLabel(); }catch(e){}
+}
+async function recToggle(){
+  if(recOn){ const d=await j('/api/rec/stop'); toast(d.msg||'已停'); setTimeout(recPoll,800); return; }
+  if(!curCh){ toast('先选一个台再录', true); return; }
+  const d=await j('/api/rec/start?code='+encodeURIComponent(curCh.code)+'&name='+encodeURIComponent(curCh.name||''));
+  toast(d.ok?('开始录制：'+(curCh.name||curCh.code)):('录不了：'+(d.msg||'')), !d.ok);
+  recPoll();
+}
+if($('recBtn')) $('recBtn').onclick=recToggle;
+recPoll(); setInterval(recPoll, 3000);
+
+/* 数字键直选：输台号，停 0.9 秒或回车就跳（遥控器和键盘一个手感） */
+var numBuf='', numT=0;
+function jumpNum(){
+  var s=numBuf; numBuf='';
+  if(!s) return;
+  var all=[]; (live&&live.groups||[]).forEach(g=>g.items.forEach(c=>all.push(c)));
+  var q=s.replace(/^0+/,'');
+  var hit=all.filter(c=>String(c.num||'').replace(/^0+/,'')===q);
+  if(!hit.length) hit=all.filter(c=>String(c.num||'').replace(/^0+/,'').startsWith(q)).slice(0,1);
+  if(!hit.length){ toast('没有 '+s+' 台', true); return; }
+  const c=hit[0];
+  toast('切到 '+c.num+' '+c.name);
+  play('/ch/'+c.code+'.m3u8', c.name, 'live:'+c.code, 'live');
+}
+document.addEventListener('keydown', function(e){
+  if(e.ctrlKey||e.metaKey||e.altKey) return;
+  var t=e.target||{}; var tag=(t.tagName||'').toLowerCase();
+  if(tag==='input'||tag==='textarea'||t.isContentEditable) return;
+  if(e.key==='F9'){ e.preventDefault(); recToggle(); return; }
+  if(/^[0-9]$/.test(e.key)){
+    e.preventDefault();
+    var now=Date.now();
+    if(now-numT>1500) numBuf='';
+    numT=now; numBuf+=e.key;
+    if(numBuf.length>3) numBuf=numBuf.slice(-3);
+    clearTimeout(window.__numT);
+    window.__numT=setTimeout(jumpNum, 900);
+    return;
+  }
+  if(e.key==='Enter'&&numBuf){ e.preventDefault(); clearTimeout(window.__numT); jumpNum(); }
+});
+
 /* ---------- 播放器由用户自己挑（2026-12-01 用户定：不要指定） ---------- */
 let plData=null, plPick='';
 function plRender(){

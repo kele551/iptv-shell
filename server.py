@@ -553,8 +553,27 @@ def update_info():
             'checked': _UPDATE['at'] > 0}
 
 
+def _index_path():
+    """页面文件：**优先热更目录里的 web/index.html**（seq=22：界面也能走补丁），其次包内。
+
+    以前只认包内 web/，改一行界面就得重打包发整包；现在补丁带上 web/index.html
+    就生效，卸载补丁/回滚也只是回到包内那份，互不影响。
+    """
+    cands = []
+    env = (os.environ.get('IPTV_PATCH_DIR') or '').strip()
+    if env:
+        cands.append(os.path.join(env, 'web', 'index.html'))
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser(r'~\AppData\Local')
+    cands.append(os.path.join(base, 'IPTV外壳', 'patch', 'web', 'index.html'))
+    cands.append(os.path.join(WEB_DIR, 'index.html'))
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return cands[-1]
+
+
 def render_index(host):
-    with open(os.path.join(WEB_DIR, 'index.html'), encoding='utf-8') as f:
+    with open(_index_path(), encoding='utf-8') as f:
         html = f.read()
     inject = ('<script>window.TPL=%s;</script>'
               % json.dumps({'title': PROV.title, 'sub': PROV.sub, 'port': PORT,
@@ -2103,6 +2122,271 @@ def _warm_segments(body, n=None):
     threading.Thread(target=run, daemon=True).start()
 
 
+# ── 频道健康度（seq=22）──────────────────────────────────────────────
+# 目的：不用靠猜「哪个台别碰」。每换一次台记一次实测，失败也记，
+# 页面上直接把「易卡 / 慢」标在台名旁边；判据全部来自实测，不写死感觉。
+_STAT = {}
+_STAT_LOCK = threading.Lock()
+_STAT_DIRTY = [0.0]
+_STAT_FILE = '频道健康度.json'
+
+
+def _local_dir(*parts):
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser(r'~\AppData\Local')
+    d = os.path.join(base, 'IPTV外壳', *parts)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _stat_path():
+    return os.path.join(_local_dir(), _STAT_FILE)
+
+
+def _stat_load():
+    try:
+        with open(_stat_path(), 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            with _STAT_LOCK:
+                _STAT.update({k: v for k, v in d.items() if isinstance(v, dict)})
+    except Exception:
+        pass
+
+
+def _stat_of(code):
+    with _STAT_LOCK:
+        return dict(_STAT.get(code) or {})
+
+
+def _stat_level(it):
+    """bad=大概率卡（失败≥2 或均值≥6 秒）；slow=起播偏慢（≥4 秒）；''=正常。"""
+    ok = int(it.get('ok') or 0)
+    fail = int(it.get('fail') or 0)
+    avg = (float(it.get('sum') or 0.0) / ok) if ok else 0.0
+    if fail >= 2 or (ok >= 2 and avg >= 6.0):
+        return 'bad'
+    if ok >= 1 and avg >= 4.0:
+        return 'slow'
+    return ''
+
+
+def _stat_bump(code, ok=True, secs=None, name=''):
+    if not code:
+        return
+    try:
+        with _STAT_LOCK:
+            it = _STAT.get(code) or {'name': name, 'ok': 0, 'fail': 0, 'sum': 0.0, 'last': 0.0, 'at': ''}
+            if name:
+                it['name'] = name
+            if ok:
+                it['ok'] = int(it.get('ok') or 0) + 1
+                if secs and secs > 0:
+                    it['sum'] = round(float(it.get('sum') or 0.0) + float(secs), 2)
+                    it['last'] = round(float(secs), 2)
+            else:
+                it['fail'] = int(it.get('fail') or 0) + 1
+            it['at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            _STAT[code] = it
+        _STAT_DIRTY[0] = time.time()
+    except Exception:
+        pass
+
+
+def _stat_flush_loop():
+    while True:
+        time.sleep(10)
+        if not _STAT_DIRTY[0]:
+            continue
+        _STAT_DIRTY[0] = 0.0
+        try:
+            with _STAT_LOCK:
+                snap = json.dumps(_STAT, ensure_ascii=False, indent=1)
+            p = _stat_path()
+            tmp = p + '.new'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(snap)
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+
+def _code_of(u):
+    m = re.search(r'/ch/([A-Za-z0-9_\-]+)(?:\.m3u8|/)', u or '')
+    return m.group(1) if m else ''
+
+
+def _name_of(code):
+    try:
+        for r in ensure_channels():
+            if r.get('code') == code:
+                return r.get('name') or ''
+    except Exception:
+        pass
+    return ''
+
+
+# ── 相邻频道预热（seq=22）────────────────────────────────────────────
+# 用户多半按上下键顺着换台，提前把一个台的片备好，换台 2.8 秒能掉到 1 秒多。
+# 三条克制：只备下一个台、只备两片、60 秒内不重复；4K 不备（一片 28 MB，抢带宽不划算）；
+# 当前正在播 4K 也不备；带「易卡」标记的台不备（别把时间浪费在烂台上）。
+_WARM_NB_T = {}
+
+
+def _warm_neighbors(code, host):
+    if CFG.get('warm_next') is False or not PROV.caps.get('seg'):
+        return
+
+    def work():
+        try:
+            time.sleep(4)                      # 先让当前台把首帧拉起来，别抢它的带宽
+            rows = ensure_channels()
+            if not rows:
+                return
+            idx = next((i for i, r in enumerate(rows) if r.get('code') == code), -1)
+            if idx < 0:
+                return
+            cur = rows[idx].get('name') or ''
+            if '4K' in cur.upper() or '超高清' in cur:
+                return
+            nxt = rows[(idx + 1) % len(rows)]
+            code2 = nxt.get('code') or ''
+            name2 = nxt.get('name') or ''
+            if not code2 or code2 == code:
+                return
+            if '4K' in name2.upper() or '超高清' in name2:
+                return
+            if _stat_level(_stat_of(code2)) == 'bad':
+                return
+            now = time.time()
+            if now - float(_WARM_NB_T.get(code2) or 0) < 60:
+                return
+            _WARM_NB_T[code2] = now
+            body = PROV.live_variant(code2, 0, host)
+            try:
+                body = _drop_newest_segment(_drop_newest_segment(body))
+            except Exception:
+                pass
+            us = re.findall(r'/seg\?u=([^"\'\s&]+)', body or '')[:2]
+            if us:
+                log('预热下一个台：%s（%d 片）' % (name2, len(us)))
+            for u in us:
+                try:
+                    _seg_ready(u)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    threading.Thread(target=work, daemon=True, name='warmnext').start()
+
+
+# ── 录制（seq=22）─────────────────────────────────────────────────────
+# 录的就是本机代理出来的分片：不重编码、不额外多开一路拉流、录到的是原始 TS。
+# 只录「已经写完」的片（和播放一样退两片），所以开头不会录进半片花屏。
+_REC = {'on': False, 'code': '', 'name': '', 'path': '', 'bytes': 0, 'segs': 0,
+        't0': 0.0, 'err': '', 'stop': False, 'max_min': 0}
+_REC_LOCK = threading.Lock()
+
+
+def _rec_safe(s):
+    return re.sub(r'[\\/:*?"<>|\s]+', '_', str(s or '频道'))[:40]
+
+
+def _rec_status():
+    with _REC_LOCK:
+        it = dict(_REC)
+    it['secs'] = round(max(0.0, time.time() - it['t0']), 1) if it.get('on') else 0.0
+    it['mb'] = round((it.get('bytes') or 0) / 1048576.0, 1)
+    it.pop('stop', None)
+    return it
+
+
+def _rec_start(code, name=''):
+    with _REC_LOCK:
+        if _REC.get('on'):
+            return False, '已经在录了：' + str(_REC.get('name') or _REC.get('code'))
+        if not PROV.caps.get('seg'):
+            return False, '这条线路不支持录制（没有分片代理）'
+        name = name or _name_of(code) or code
+        fn = '%s_%s.ts' % (_rec_safe(name), time.strftime('%Y%m%d_%H%M%S'))
+        path = os.path.join(_local_dir('录制'), fn)
+        _REC.update({'on': True, 'code': code, 'name': name, 'path': path, 'bytes': 0,
+                     'segs': 0, 't0': time.time(), 'err': '', 'stop': False,
+                     'max_min': int(CFG.get('rec_max_min') or 180)})
+    threading.Thread(target=_rec_worker, args=(code, name, path), daemon=True, name='rec').start()
+    log('开始录制：%s -> %s' % (name, path))
+    return True, path
+
+
+def _rec_stop():
+    with _REC_LOCK:
+        if not _REC.get('on'):
+            return False, '现在没在录'
+        _REC['stop'] = True
+    return True, '正在收尾'
+
+
+def _rec_worker(code, name, path):
+    host = '127.0.0.1:%d' % PORT
+    seen = set()
+    f = None
+    try:
+        f = open(path, 'wb')
+        while True:
+            with _REC_LOCK:
+                stop = _REC.get('stop')
+                mm = int(_REC.get('max_min') or 0)
+                over = bool(mm) and (time.time() - float(_REC.get('t0') or 0)) > mm * 60
+            if stop or over:
+                break
+            try:
+                body = PROV.live_variant(code, 0, host)
+                body = _drop_newest_segment(_drop_newest_segment(body))
+                for u in re.findall(r'/seg\?u=([^"\'\s&]+)', body or ''):
+                    if u in seen:
+                        continue
+                    seen.add(u)
+                    try:
+                        url, ua = _seg_upstream(u)
+                        data, _ct = _seg_full(url, ua)
+                    except Exception:
+                        continue
+                    if not data:
+                        continue
+                    f.write(data)
+                    with _REC_LOCK:
+                        _REC['bytes'] = int(_REC.get('bytes') or 0) + len(data)
+                        _REC['segs'] = int(_REC.get('segs') or 0) + 1
+                f.flush()
+            except Exception as e:
+                with _REC_LOCK:
+                    _REC['err'] = str(e)[:200]
+            time.sleep(1.0)
+    except Exception as e:
+        with _REC_LOCK:
+            _REC['err'] = '录制中断：%s' % str(e)[:200]
+    finally:
+        try:
+            if f:
+                f.close()
+        except Exception:
+            pass
+        with _REC_LOCK:
+            done = dict(_REC)
+            _REC.update({'on': False, 'stop': False, 'code': '', 'name': '', 'path': '',
+                         'bytes': 0, 'segs': 0, 't0': 0.0})
+        log('录制结束：%s（%.1f MB / %d 片）%s' % (done.get('name') or '',
+                                              (done.get('bytes') or 0) / 1048576.0,
+                                              done.get('segs') or 0, done.get('path') or ''))
+
+
+_stat_load()
+threading.Thread(target=_stat_flush_loop, daemon=True, name='chstat').start()
+
+
 def _unwrap_segments(body):
     """把清单里的 /seg?u=<b64> 换回运营商原始地址（seq=13 直连模式用）。
     参考 akiralereal/iptv 的「标准版」：服务器只给清单，分片让播放器直连 CDN。
@@ -2191,6 +2475,7 @@ def _play_async(u, t, t0):
         ok, err = False, str(e)
     _report.breadcrumb('play:ok' if ok else 'play:fail', ok)
     if not ok:
+        _stat_bump(_code_of(u), False, None, t or '')
         _rlog_error('播放失败', 片名=t or '', 地址=u, 原因=err or '播放器没起来')
         _maybe_report('播放失败')
         return
@@ -2198,10 +2483,13 @@ def _play_async(u, t, t0):
     pid = _mpv.get('pid')
     log('交给 MPV：%s %s（启动 %.1f 秒）' % (t or u, u, t_start))
     ff = _first_frame_wait(pid, t0)
+    code_u = _code_of(u)
     if ff > 0:
+        _stat_bump(code_u, True, ff, t or '')
         log('换台耗时：%s 出画面 %.1f 秒（其中起播放器 %.1f 秒）' % (t or u, ff, t_start))
         _rlog_log('换台耗时', 台名=t or '', 总耗时=round(ff, 1), 起播放器=round(t_start, 1))
     else:
+        _stat_bump(code_u, False, None, t or '')
         log('换台耗时：%s 40 秒内没测到画面（起播放器 %.1f 秒）' % (t or u, t_start))
     _watch_play(pid, t, u, t0)
 
@@ -3255,6 +3543,34 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(build_live_json())
                 return
 
+            if path == '/api/chstat.json':
+                with _STAT_LOCK:
+                    snap = {k: dict(v) for k, v in _STAT.items()}
+                out = {}
+                for k, v in snap.items():
+                    v['level'] = _stat_level(v)
+                    ok = int(v.get('ok') or 0)
+                    v['avg'] = round((float(v.get('sum') or 0.0) / ok), 1) if ok else 0.0
+                    out[k] = v
+                self._json({'channels': out})
+                return
+
+            if path == '/api/rec/start':
+                code = _norm_code(urllib.parse.unquote((q.get('code') or [''])[0]))
+                nm = urllib.parse.unquote((q.get('name') or [''])[0])
+                ok, msg = _rec_start(code, nm)
+                self._json({'ok': ok, 'msg': msg, 'file': msg if ok else ''})
+                return
+
+            if path == '/api/rec/stop':
+                ok, msg = _rec_stop()
+                self._json({'ok': ok, 'msg': msg})
+                return
+
+            if path == '/api/rec/status':
+                self._json(_rec_status())
+                return
+
             if path == '/poster' and PROV.caps.get('poster'):
                 rel = urllib.parse.unquote((q.get('u') or [''])[0])
                 data = PROV.poster(rel)
@@ -3363,6 +3679,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 顺手把播放器最先要的那几片**并发**预取进缓存（seq=20：3 片顺序 → 6 片 4 路并发）
                 try:
                     _warm_segments(body)
+                except Exception:
+                    pass
+                try:
+                    _warm_neighbors(m.group(1), host)
                 except Exception:
                     pass
                 self._send(200, body, 'application/vnd.apple.mpegurl')
