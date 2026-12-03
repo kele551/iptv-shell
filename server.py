@@ -2387,6 +2387,159 @@ _stat_load()
 threading.Thread(target=_stat_flush_loop, daemon=True, name='chstat').start()
 
 
+# ── 本地时移（seq=22）：边播边把分片按顺序落盘，回头就从盘上取 ──
+# 为什么自己做而不让播放器拖：mpv 对 HLS 直播只能"暂停",往回拖要自己给历史分片。
+# 只给正在看的那一个台开缓冲（多开会白占硬盘），切片原样存 TS，不重编码。
+_TS_MIN = max(3, int(CFG.get('timeshift_min') or 30))
+_TS_MAX_MB = max(200, int(CFG.get('timeshift_max_mb') or 4000))
+_TS_LOCK = threading.Lock()
+_TS = {'on': False, 'code': '', 'name': '', 'dir': '', 'items': [], 'bytes': 0,
+       'delay': 0, 'paused': False, 'idle': 0.0, 'seq': 0, 'gen': 0}
+
+
+def _ts_begin(code, name):
+    with _TS_LOCK:
+        if _TS['on'] and _TS['code'] == code:
+            _TS['idle'] = 0.0
+            return
+        old = _TS['dir']
+        gen = int(_TS.get('gen') or 0) + 1
+        _TS.update({'on': True, 'code': code, 'name': name or '', 'items': [], 'bytes': 0,
+                    'delay': 0, 'paused': False, 'idle': 0.0,
+                    'dir': os.path.join(_local_dir('时移'), code), 'gen': gen,
+                    'seq': int(time.time()) % 100000})
+    if old and os.path.isdir(old):
+        shutil.rmtree(old, ignore_errors=True)
+    try:
+        os.makedirs(_TS['dir'], exist_ok=True)
+    except Exception:
+        pass
+    threading.Thread(target=_ts_worker, args=(code, gen), daemon=True, name='timeshift').start()
+    log('时移缓冲开始：%s（留 %d 分钟 / 上限 %d MB）' % (name or code, _TS_MIN, _TS_MAX_MB))
+
+
+def _ts_worker(code, gen):
+    host = '127.0.0.1:%d' % PORT
+    seen = set()
+    last_new = time.time()
+    idx = _TS['seq']
+    while True:
+        with _TS_LOCK:
+            if (not _TS['on']) or _TS['code'] != code or int(_TS.get('gen') or 0) != gen:
+                return
+        try:
+            body = PROV.live_variant(code, 0, host)
+            body = _drop_newest_segment(_drop_newest_segment(body))
+            for u in re.findall(r'/seg\?u=([^"\'\s&]+)', body or ''):
+                if u in seen:
+                    continue
+                seen.add(u)
+                try:
+                    # 走共享分片缓存：播放器正在拉的片直接命中/等同一次下载，
+                    # 时移不额外多吃一条带宽（2026-12-03 实测：独立再取会和播放抢带宽，缓冲反而掉队）。
+                    data, _ct = _seg_ready(u)
+                except Exception:
+                    continue
+                if not data:
+                    continue
+                idx += 1
+                fn = '%d.ts' % idx
+                full = os.path.join(_TS['dir'], fn)
+                try:
+                    with open(full, 'wb') as f:
+                        f.write(data)
+                except Exception:
+                    continue
+                with _TS_LOCK:
+                    if int(_TS.get('gen') or 0) != gen:
+                        return
+                    _TS['items'].append({'i': idx, 'f': fn, 't': time.time(), 'n': len(data)})
+                    _TS['bytes'] = int(_TS.get('bytes') or 0) + len(data)
+                last_new = time.time()
+        except Exception:
+            pass
+        # 掐头：超时长的、超体积的，从最老的删
+        drop = []
+        with _TS_LOCK:
+            now = time.time()
+            items = _TS['items']
+            while items and (now - items[0]['t']) > _TS_MIN * 60:
+                drop.append(items.pop(0))
+            total = sum(x['n'] for x in items)
+            while items and total > _TS_MAX_MB * 1048576:
+                x = items.pop(0)
+                total -= x['n']
+                drop.append(x)
+            _TS['bytes'] = total
+            _TS['idle'] = now - last_new
+            if _TS['idle'] > 180:
+                _TS['on'] = False
+                log('时移缓冲结束：%s' % code)
+                return
+        for x in drop:
+            try:
+                os.remove(os.path.join(_TS['dir'], x['f']))
+            except Exception:
+                pass
+        time.sleep(0.15)
+
+
+def _ts_playlist(code, delay):
+    """按「晚 delay 秒」拼一份滑动清单：选墙钟上已经过去的分片，序号只增不减。"""
+    with _TS_LOCK:
+        items = [dict(x) for x in _TS['items']] if _TS['code'] == code else []
+    if not items:
+        return None
+    tgt = time.time() - max(0, delay)
+    sel = [x for x in items if x['t'] <= tgt][-4:]
+    if len(sel) < 2:
+        sel = items[-4:]
+    out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:4',
+           '#EXT-X-MEDIA-SEQUENCE:%d' % sel[0]['i']]
+    for x in sel:
+        out.append('#EXTINF:%.3f,' % 3.0)
+        out.append('/ts/seg/%s/%d.ts' % (code, x['i']))
+    return '\n'.join(out) + '\n'
+
+
+def _ts_back(sec):
+    with _TS_LOCK:
+        if not _TS['on']:
+            return False, '这个台还没开始缓冲，先播起来再后退', None
+        code = _TS['code']
+        name = _TS['name']
+        oldest = (_TS['items'][0]['t'] if _TS['items'] else time.time())
+        have = int(max(0, time.time() - oldest))
+        if have < 6:
+            return False, '刚开播，缓冲还不够（%d 秒）' % have, None
+        _TS['delay'] = min(int(_TS.get('delay') or 0) + int(sec), have)
+        d = int(_TS['delay'])
+    return True, '已后退 %d 秒（共晚 %d 秒，可用 %d 秒）' % (int(sec), d, have), \
+        {'path': '/ts/%s.m3u8?d=%d' % (code, d), 'title': name, 'delay': d}
+
+
+def _ts_live():
+    with _TS_LOCK:
+        if not _TS['code']:
+            return False, '还没选台', None
+        code = _TS['code']
+        name = _TS['name']
+        _TS['delay'] = 0
+    return True, '已回到直播', {'path': '/ch/%s/v.m3u8' % code, 'title': name, 'delay': 0}
+
+
+def _ts_pause(on=None):
+    with _TS_LOCK:
+        cur = bool(_TS.get('paused'))
+        want = (not cur) if on is None else bool(on)
+    ok = _mpv_pipe_cmd({'command': ['set_property', 'pause', 'yes' if want else 'no']})
+    if not ok:
+        return False, '播放器没响应（可能没在播）', None
+    with _TS_LOCK:
+        _TS['paused'] = want
+    return True, ('已暂停' if want else '继续播放'), {'paused': want}
+
+
 def _unwrap_segments(body):
     """把清单里的 /seg?u=<b64> 换回运营商原始地址（seq=13 直连模式用）。
     参考 akiralereal/iptv 的「标准版」：服务器只给清单，分片让播放器直连 CDN。
@@ -2469,6 +2622,8 @@ def _first_frame_wait(pid, t0, limit=40.0):
 def _play_async(u, t, t0):
     """seq=14：后台起播放器，不阻塞界面；顺手把每段耗时记进日志。"""
     url = 'http://127.0.0.1:%d%s' % (PORT, u)
+    if re.match(r'^/ch/[A-Za-z0-9_\-]+/v\.m3u8', u or ''):
+        _ts_begin(_code_of(u), t or '')
     try:
         ok, err = mpv_play(url, t)
     except Exception as e:
@@ -3569,6 +3724,71 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == '/api/rec/status':
                 self._json(_rec_status())
+                return
+
+            if path == '/api/ts/state':
+                with _TS_LOCK:
+                    snap = {'on': _TS['on'], 'code': _TS['code'], 'name': _TS['name'],
+                            'delay': int(_TS.get('delay') or 0), 'paused': bool(_TS.get('paused')),
+                            'segs': len(_TS['items']),
+                            'mb': round((_TS.get('bytes') or 0) / 1048576.0, 1),
+                            'minutes': _TS_MIN}
+                self._json(snap)
+                return
+
+            if path == '/api/ts/back':
+                try:
+                    sec = int(float((q.get('sec') or ['30'])[0]))
+                except Exception:
+                    sec = 30
+                ok, msg, extra = _ts_back(sec)
+                out = {'ok': ok, 'msg': msg}
+                out.update(extra or {})
+                self._json(out)
+                return
+
+            if path == '/api/ts/live':
+                ok, msg, extra = _ts_live()
+                out = {'ok': ok, 'msg': msg}
+                out.update(extra or {})
+                self._json(out)
+                return
+
+            if path == '/api/ts/pause':
+                v = (q.get('on') or [''])[0]
+                ok, msg, extra = _ts_pause(None if v == '' else v in ('1', 'true', 'yes'))
+                out = {'ok': ok, 'msg': msg}
+                out.update(extra or {})
+                self._json(out)
+                return
+
+            m = re.match(r'^/ts/([A-Za-z0-9_\-]+)\.m3u8$', path)
+            if m:
+                try:
+                    delay = int(float((q.get('d') or ['0'])[0]))
+                except Exception:
+                    delay = 0
+                body = _ts_playlist(m.group(1), delay)
+                if body:
+                    self._send(200, body, 'application/vnd.apple.mpegurl',
+                               {'Cache-Control': 'no-store'})
+                else:
+                    self._send(404, '#EXTM3U\n# 这个台还没缓冲\n')
+                return
+
+            m = re.match(r'^/ts/seg/([A-Za-z0-9_\-]+)/(\d+)\.ts$', path)
+            if m:
+                with _TS_LOCK:
+                    dirp = _TS['dir'] if _TS['code'] == m.group(1) else ''
+                fp = os.path.join(dirp, m.group(2) + '.ts') if dirp else ''
+                data = b''
+                if fp and os.path.isfile(fp):
+                    try:
+                        with open(fp, 'rb') as f:
+                            data = f.read()
+                    except Exception:
+                        data = b''
+                self._send(200 if data else 404, data, 'video/mp2t')
                 return
 
             if path == '/poster' and PROV.caps.get('poster'):

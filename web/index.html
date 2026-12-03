@@ -69,6 +69,7 @@ input:focus{border-color:var(--blue)}
 .hb.bad{background:rgba(214,69,69,.18);color:#ef7d7d}
 .badge.rec{color:#ef7d7d}
 .badge.rec.on{color:#fff;background:var(--red);border-radius:var(--r-full);padding:0 8px}
+.badge.on{color:#fff;background:var(--blue);border-radius:var(--r-full);padding:0 8px}
 .epg{width:430px;flex:none;background:var(--bg-1);border-left:1px solid var(--line);display:none;flex-direction:column;min-height:0}
 .epg.on{display:flex}
 .epg .hd{display:flex;align-items:center;gap:var(--sp-75);padding:var(--sp-100) var(--sp-200);border-bottom:1px solid var(--line)}
@@ -269,6 +270,9 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
   <div class="badge" id="ver" style="color:#4fbd86">界面 --</div>
   <div class="badge" id="plBtn" role="button" tabindex="0" style="cursor:pointer" title="选这台电脑用哪个播放器放">播放器</div>
 <div class="badge rec" id="recBtn" role="button" tabindex="0" style="cursor:pointer" title="录当前频道（F9）">录制</div>
+<div class="badge" id="tsPause" role="button" tabindex="0" style="cursor:pointer" title="暂停 / 继续（P）">暂停</div>
+<div class="badge" id="tsBack" role="button" tabindex="0" style="cursor:pointer" title="往回退 30 秒（B）">后退30秒</div>
+<div class="badge" id="tsLive" role="button" tabindex="0" style="cursor:pointer" title="丢掉延时，回到直播（L）">回到直播</div>
   <div class="tabs"><div class="tab on" data-tab="live">直播</div><div class="tab" data-tab="vod">点播</div><div class="tab" data-tab="replay" id="tabReplay" style="display:none">回看</div></div>
   <div class="agent" id="agentBtn">接线路？复制给智能体的一句话</div>
 </header>
@@ -986,6 +990,41 @@ async function recToggle(){
 if($('recBtn')) $('recBtn').onclick=recToggle;
 recPoll(); setInterval(recPoll, 3000);
 
+/* 时移：暂停 / 往回退 30 秒 / 回到直播（只有正在看的这个台在盘上留缓冲） */
+var tsPaused=false, tsDelay=0;
+function fmtDelay(s){ s=Math.floor(s||0); return s>=60?(Math.floor(s/60)+'分'+(s%60?(s%60)+'秒':'')):(s+'秒'); }
+function tsLabel(){
+  var p=$('tsPause'); if(p){ p.textContent=tsPaused?'继续播':'暂停'; p.className='badge'+(tsPaused?' on':''); }
+  var b=$('tsBack'); if(b) b.textContent=tsDelay>0?('后退30秒 · 晚'+fmtDelay(tsDelay)):'后退30秒';
+  var l=$('tsLive'); if(l) l.className='badge'+(tsDelay>0?' on':'');
+}
+async function tsState(){
+  try{ const d=await j('/api/ts/state'); tsPaused=!!d.paused; tsDelay=+d.delay||0; tsLabel(); }catch(e){}
+}
+async function tsPause(){
+  if(!curCh){ toast('先选一个台', true); return; }
+  const d=await j('/api/ts/pause'); toast(d.msg||'', !d.ok); tsState();
+}
+async function tsBack(){
+  if(!curCh){ toast('先选一个台', true); return; }
+  const d=await j('/api/ts/back?sec=30');
+  if(!d.ok){ toast(d.msg||'退不了', true); tsState(); return; }
+  toast(d.msg||'');
+  if(d.path) play(d.path, d.title||curCh.name||'');
+  setTimeout(tsState, 800);
+}
+async function tsLive(){
+  if(!curCh){ toast('先选一个台', true); return; }
+  const d=await j('/api/ts/live');
+  toast(d.msg||'', !d.ok);
+  if(d.ok&&d.path) play(d.path, d.title||curCh.name||'');
+  setTimeout(tsState, 800);
+}
+if($('tsPause')) $('tsPause').onclick=tsPause;
+if($('tsBack')) $('tsBack').onclick=tsBack;
+if($('tsLive')) $('tsLive').onclick=tsLive;
+tsState(); setInterval(tsState, 8000);
+
 /* 数字键直选：输台号，停 0.9 秒或回车就跳（遥控器和键盘一个手感） */
 var numBuf='', numT=0;
 function jumpNum(){
@@ -1005,6 +1044,9 @@ document.addEventListener('keydown', function(e){
   var t=e.target||{}; var tag=(t.tagName||'').toLowerCase();
   if(tag==='input'||tag==='textarea'||t.isContentEditable) return;
   if(e.key==='F9'){ e.preventDefault(); recToggle(); return; }
+  if(e.key==='p'||e.key==='P'){ e.preventDefault(); tsPause(); return; }
+  if(e.key==='b'||e.key==='B'){ e.preventDefault(); tsBack(); return; }
+  if(e.key==='l'||e.key==='L'){ e.preventDefault(); tsLive(); return; }
   if(/^[0-9]$/.test(e.key)){
     e.preventDefault();
     var now=Date.now();
