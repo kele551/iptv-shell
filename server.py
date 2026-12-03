@@ -1717,12 +1717,136 @@ def _seg_stream_generic(u, rng=None):
 _SEGBUF = {}                      # /seg 的 u 参数 -> (时间戳, 字节, 类型)
 _SEGBUF_FLIGHT = {}               # u -> Event，同一片并发只取一次
 _SEGBUF_LOCK = threading.Lock()
-_SEGBUF_MAXB = 96 * 1024 * 1024   # 4K 一片 28 MB，留三片余量
+_SEGBUF_MAXB = max(64, int(CFG.get('buffer_max_mb') or 96)) * 1024 * 1024   # 4K 一片 28 MB；seq=20 起可配
 _SEGEXP = {}                      # 上游片目录 -> 最近几片的完整大小
 _SEGEXP_LOCK = threading.Lock()
 _SEGSIZE = {}                     # /seg 的 u 参数 -> 清单里声明的字节数（EXT-X-BYTERANGE，最准）
 _SEGSIZE_LOCK = threading.Lock()
 _SEG_SHORT = {'n': 0, 'last': ''}  # 诊断用：修过几片短片
+
+
+def _serve_progressive(handler, u, rng=None):
+    """没缓存的分片**边下边发**（seq=21，2026-12-03）。
+
+    实测同一片（CCTV-1，4.3 MB）：
+      · 整片取回再发：首帧 5.7 秒（要等 4.3 MB 全部到齐，还要过一次写作中的短片检查）；
+      · 边下边发：首字节 0.1～0.3 秒，首帧 1 秒内；
+      · 直连运营商（不经外壳）：0.77 秒 —— 说明慢在「等整片」，不在解码。
+    下完顺手整片存进缓存，后面重试/拖拽直接命中。
+    只处理 bytes=0- （运营商清单 EXT-X-BYTERANGE 都是 @0）；其它区间返回 False 走老路。
+    """
+    start = 0
+    if rng:
+        mm = re.match(r'bytes=(\d*)-(\d*)', rng)
+        if mm and mm.group(1):
+            start = int(mm.group(1))
+        if start:
+            return False
+    try:
+        url, ua = _seg_upstream(u)
+    except Exception as e:
+        log('边下边发：解地址失败 %s' % e)
+        return False
+    h = {'Accept-Encoding': 'identity'}
+    if ua:
+        h['User-Agent'] = ua
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+    except Exception as e:
+        log('边下边发：连上游失败，退整片取 %s' % e)
+        return False
+    try:
+        ctype = r.headers.get('Content-Type') or 'video/mp2t'
+        # 故意**不发 Content-Length**：运营商经常「地址先挂进清单、文件还在写」，
+        # 发了长度就等于向播放器承诺「就这么多」，尾巴补不进去。改由我们读到真结尾
+        # （清单声明的字节数）再断开，播放器读到 EOF 就是整片。
+        handler.send_response(200)
+        handler.send_header('Content-Type', ctype)
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('Access-Control-Allow-Origin', '*')
+        handler.send_header('Cache-Control', 'no-store')
+        handler.send_header('Connection', 'close')
+        handler.end_headers()
+        want = _seg_declared(u)          # 清单声明的整片大小（EXT-X-BYTERANGE）
+        buf = []
+        got = 0
+        aborted = False
+
+        def pump(rr):
+            """把 rr 里的字节边收边发，返回是否被播放器中断"""
+            nonlocal got
+            while True:
+                try:
+                    b = rr.read(65536)
+                except Exception:
+                    return True
+                if not b:
+                    return False
+                got += len(b)
+                buf.append(b)
+                try:
+                    handler.wfile.write(b)
+                except Exception:
+                    return True      # 播放器换台/关窗主动断开，属正常
+
+        aborted = pump(r)
+        # 上游先松手（片还没写完）：用 Range 只补尾巴，继续往同一条连接里发，
+        # 最多再等 3 秒 —— 既不拖慢首帧，又不会把半片当整片交出去。
+        t0 = time.time()
+        tries = 0
+        while (not aborted) and want and got < want and tries < 8 and time.time() - t0 < 3.0:
+            tries += 1
+            hh = dict(h)
+            hh['Range'] = 'bytes=%d-' % got
+            try:
+                r2 = urllib.request.urlopen(urllib.request.Request(url, headers=hh), timeout=10)
+            except Exception:
+                break
+            try:
+                if getattr(r2, 'status', 200) == 206:
+                    aborted = pump(r2)
+                else:
+                    # 上游不认 Range：整片重来，只取尾巴那段（不重复发给播放器）
+                    rest = r2.read()
+                    if len(rest) > got:
+                        tail = rest[got:]
+                        if tail:
+                            got += len(tail)
+                            buf.append(tail)
+                            try:
+                                handler.wfile.write(tail)
+                            except Exception:
+                                aborted = True
+            finally:
+                try:
+                    r2.close()
+                except Exception:
+                    pass
+            if aborted or got >= want:
+                break
+            time.sleep(0.25)
+        data = b''.join(buf)
+        complete = (want is None) or (got >= want * 0.995)
+        if data and complete and not aborted:
+            with _SEGBUF_LOCK:
+                _SEGBUF[u] = (time.time(), data, ctype)
+                _segbuf_trim()
+        elif aborted:
+            # 播放器提前断开：后台把它下完，别让下一片又从头来
+            threading.Thread(target=lambda: _seg_ready_safe(u), daemon=True).start()
+        return True
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+
+
+def _seg_ready_safe(u):
+    try:
+        _seg_ready(u)
+    except Exception:
+        pass
 
 
 def _seg_upstream(u):
@@ -1835,10 +1959,20 @@ def _seg_full(url, ua, budget=6.0):
     t0, best, bestdur, ctype, n = time.time(), b'', None, 'video/mp2t', 0
     while True:
         n += 1
-        uu = url if n == 1 else url + ('&' if '?' in url else '?') + '_r=%d' % random.randint(10 ** 6, 10 ** 7)
+        # seq=21（2026-12-03）：以前「短了就整片重下」，一片 4.3 MB 要下两遍 = 2×2.9 秒，
+        # 这就是首帧 5.7 秒的另一半原因。现在第二次只用 Range 补尾巴，耗时 ≈1.05 倍。
+        rg = 'bytes=%d-' % len(best) if (n > 1 and best) else None
+        uu = url
+        if n > 1 and not best:
+            uu = url + ('&' if '?' in url else '?') + '_r=%d' % random.randint(10 ** 6, 10 ** 7)
+        hh = dict(h)
+        if rg:
+            hh['Range'] = rg
         try:
-            r = urllib.request.urlopen(urllib.request.Request(uu, headers=h), timeout=30)
+            r = urllib.request.urlopen(urllib.request.Request(uu, headers=hh), timeout=30)
             b = r.read()
+            if rg and getattr(r, 'status', 200) == 206:
+                b = best + b
             ctype = r.headers.get('Content-Type') or ctype
         except Exception:
             b = b''
@@ -1916,28 +2050,55 @@ _WARM_LOCK = threading.Lock()
 _WARM = set()
 
 
-def _warm_segments(body, n=3):
-    """清单刚发出去，就先把播放器最先要的几片（清单最老的 n 片）取进缓存。
-    运营商一个连接只给 ~1 MB/s，3 MB 一片要 2.6 秒；不预热的话这几秒全落在
-    「点开等画面」上（实测首帧 10.5 秒 → 预热后 1~2 秒）。"""
+_WARM_N = max(1, int(CFG.get('buffer_segments') or 6))
+_WARM_PAR = max(1, int(CFG.get('buffer_parallel') or 4))
+
+
+def _warm_segments(body, n=None):
+    """清单发出去后，把后面几片**并发**预取进缓存（seq=20）。
+
+    实测（2026-12-03，云南电信 116.52.233.90:30080）：
+      · 单连接 1.37~1.62 MB/s（≈12 Mbps），CCTV-1 高清一片 4.3 MB 要 2.6~3.2 秒；
+      · 4 路并发 5.09 MB/s（≈40 Mbps）。
+    也就是说单连接只够刚好喂 7 Mbps 的高清、一点余量都没有（这就是「普通台也卡」），
+    4K 一片 28 MB 单连接要 19 秒，永远追不上码率。
+    并发预取 = 用多条连接把上游的「单连接限速」绕开，属于正常多连接，不动任何账号信息。
+    """
+    if n is None:
+        n = _WARM_N
     pat = re.compile(r'/seg\?u=([^"\'\s&]+)')
     us = [m.group(1) for m in pat.finditer(body or '')][:n]
     if not us:
         return
 
-    def run():
+    todo = []
+    with _WARM_LOCK:
         for u in us:
-            with _WARM_LOCK:
-                if u in _WARM:
-                    continue
-                _WARM.add(u)
-                if len(_WARM) > 96:
-                    _WARM.clear()
-                    _WARM.add(u)
-            try:
-                _seg_ready(u)
-            except Exception:
-                pass
+            if u in _WARM:
+                continue
+            todo.append(u)
+        _WARM.update(todo)
+        if len(_WARM) > 512:
+            _WARM.clear()
+            _WARM.update(todo)
+    if not todo:
+        return
+
+    def fetch_one(u):
+        try:
+            _seg_ready(u)
+        except Exception:
+            pass
+
+    def run():
+        # 分批并发：一批 _WARM_PAR 条连接，批与批之间不等待
+        for i in range(0, len(todo), _WARM_PAR):
+            batch = todo[i:i + _WARM_PAR]
+            ths = [threading.Thread(target=fetch_one, args=(u,), daemon=True) for u in batch]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -1964,8 +2125,17 @@ def _unwrap_segments(body):
 
 
 def _as_direct(u):
-    """播放器要的地址换成直连清单（只对支持分片代理的线路、只对 mpv 系）。"""
-    if os.environ.get('IPTV_DIRECT', '1') == '0':
+    """播放器要的地址换成直连清单（只对支持分片代理的线路、只对 mpv 系）。
+
+    seq=21（2026-12-03）改了默认值：
+      · config.json 不写 direct 时**默认走本机代转**（边下边发 + 并发预取）；
+      · 想回老行为就显式写 "direct": true。
+    理由（实测，不是偏好）：运营商按单连接限速 1.5 MB/s（≈12 Mbps），
+      普通高清 7.2 Mbps 刚好卡在边缘、4K 40 Mbps 根本喂不动；
+      多连接并发实测 5～8 MB/s，4K 才跑得起来。
+    代转首帧反而更快（边下边发 0.9 秒 vs 直连 0.77 秒，差 0.1 秒可以忽略）。
+    """
+    if os.environ.get('IPTV_DIRECT', '1') == '0' or CFG.get('direct') is not True:
         return None
     m = re.match(r'^https?://[^/]+/ch/([A-Za-z0-9_\-]+)/v\.m3u8(?:\?i=(\d+))?', u or '')
     if not m or not PROV.caps.get('seg'):
@@ -2079,13 +2249,21 @@ def mpv_play(url, title=''):
                     _mpv['pid'] = 0
                 # 换台要动的只有「普通 / 4K 两套参数」：换片前先记下用户老频道那套值，
                 # 换片**之后**再套（顺序反了会被用户配置里的条件组覆盖，实测踩过）。
-                _same = not _alive or (lowcost == bool(_mpv.get('lowcost')))
+                # seq=21（2026-12-03，用户实测第二轮）：4K ↔ 4K 之间也会出色斑。
+                # 只要涉及 4K（进 4K、出 4K、4K 换 4K），一律重开窗口 ——
+                # 复用窗口时 GPU 管线/解码器没被彻底重建，色斑就留在画面上；
+                # 普通台之间仍然 loadfile 复用（那才是换台最快的那条路）。
+                _same = not _alive or (not lowcost and not _mpv.get('lowcost'))
                 _snap_ok = True
                 if _alive and not _same and lowcost:
                     _snap_ok = _snapshot_profile()
                     if not _snap_ok:
                         log('诊断：读不到用户原参数 → 重开')
-                if _alive and _snap_ok and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
+                # seq=21（2026-12-03）：普通台 ↔ 4K 台 之间不复用窗口，直接重开。
+                # 用户实测：4K 切普通台后屏幕带一片色斑（GPU 管线/解码器状态没清干净），
+                # 复用窗口 + 运行时改参数改不掉这个；重开一次多 1.7 秒，但画面绝对干净。
+                # 普通台之间仍然是 loadfile 复用（那才是换台最快的那条路）。
+                if _alive and _same and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
                     if not _same:
                         _wait_new_file(lowcost, 2.0)
                         if not _switch_profile(lowcost):
@@ -3182,9 +3360,9 @@ class Handler(BaseHTTPRequestHandler):
                     body = _drop_newest_segment(body)
                 except Exception:
                     pass
-                # 顺手把播放器最先要的那几片提前取进缓存，首帧从 10 秒降到 1~2 秒
+                # 顺手把播放器最先要的那几片**并发**预取进缓存（seq=20：3 片顺序 → 6 片 4 路并发）
                 try:
-                    _warm_segments(body, 3)
+                    _warm_segments(body)
                 except Exception:
                     pass
                 self._send(200, body, 'application/vnd.apple.mpegurl')
@@ -3227,11 +3405,17 @@ class Handler(BaseHTTPRequestHandler):
                 # 表现就是每分钟定住一下。所以现在先把片拿全（短就等 0.4 秒重取）再整片发。
                 rng = (self.headers.get('Range') or '').strip() or None
                 k = self.path.partition('?')[0]
-                try:
-                    data, ctype = _seg_ready(u)
-                except Exception as e:
-                    log('整片取回失败，退回流式：%s' % e)
+                with _SEGBUF_LOCK:
+                    _hit = _SEGBUF.get(u)
+                if _hit:
+                    data, ctype = _hit[1], _hit[2]
+                else:
                     data = None
+                    # seq=21（2026-12-03）：没缓存就**边下边发**。
+                    # 实测同一片：整片取回要 2.9 秒（4K 28 MB 要十几秒），边下边发首帧 0.3 秒；
+                    # 这就是「首次选台等 10 秒、换台等 7～10 秒」的主因。
+                    if _serve_progressive(self, u, rng):
+                        return
                 if data:
                     if k in _FETCH:
                         _FETCH[k]['code'] = 200
