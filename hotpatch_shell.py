@@ -274,7 +274,12 @@ def check_once() -> str:
                 continue
             seq = int(man.get("seq") or 0)
             if seq <= from_version:
-                return f"已是最新（seq={from_version}）"
+                # 2026-12-03（发 seq=21 时踩到）：raw.githubusercontent 有 CDN 缓存，
+                # 可能还返回旧号。以前这里直接 return「已是最新」，后面 Pages 已经更新
+                # 也永远装不上（用户得等缓存过期）。现在只记一笔、继续试下一个源，
+                # 所有源都不比本机新才回「已是最新」。
+                last = f"已是最新（seq={from_version}）"
+                continue
             need = str(man.get("min_launcher") or "")
             ver = _app_version()          # 必须在调用时取，模块级常量那时还没注入
             if need and _vtuple(ver) < _vtuple(need):
