@@ -1121,16 +1121,16 @@ def _exit_no_page(reason):
 
 
 def _page_watch_loop():
-    """每 3 秒看一眼：页面没了、播放器也关了 → 退出。"""
+    """每秒看一眼：页面关了 → 后台连播放器一起退（2026-12-03 用户定「关页面就退出」）。"""
     while True:
         try:
             secs = _page_exit_seconds()
             if secs and _PAGE['seen']:
                 now = time.time()
-                if _PAGE['bye'] and now - _PAGE['bye'] > 3:
-                    if not _ours_alive():
-                        _exit_no_page('收到关页面信号')
-                elif now - _PAGE['last'] > secs and not _ours_alive():
+                if _PAGE['bye'] and now - _PAGE['bye'] > 2:
+                    # 2 秒不是犹豫，是留给「刷新页面」：刷新会先发 bye，紧接着新页面会 ping 回来。
+                    _exit_no_page('收到关页面信号')
+                elif now - _PAGE['last'] > secs:
                     _exit_no_page('%d 秒没收到页面心跳' % int(now - _PAGE['last']))
         except Exception:
             pass
