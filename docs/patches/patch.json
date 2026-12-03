@@ -1,10 +1,9 @@
 {
   "app": "shell",
-  "created": "2026-12-03 15:23:19",
+  "created": "2026-12-03 15:56:21",
   "files": {
-    "server.py": "0f719bc833659ac1db0f9faf663bb2319e9a172b16780a43a574f7fa2892345c",
-    "web/index.html": "abe8099bca5ab9c74162957f98f28815a7e34c579386d94345107b1fb1362019"
+    "server.py": "efef4232a837ce8c07b025406e06dbaa65f7f3ba42d5585a3ea0bf08506125d6"
   },
   "min_launcher": "1.1.14",
-  "seq": 23
+  "seq": 24
 }

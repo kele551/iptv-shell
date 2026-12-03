@@ -888,6 +888,20 @@ def main():
                     else:
                         say(False, '4K台没下发降负参数',
                             '%s：命令行与运行时都没看到降负参数，4K 可能仍卡' % k4name[:16])
+                    # 2026-12-03 用户报「4K 全屏有黑斑」：真机截图定位到 D3D11 全屏呈现
+                    # （窗口化干净、全屏整片黑块，换 Vulkan 呈现干净），解码侧同时要拷贝式。
+                    # 两道都立成闸门：谁把 Vulkan 或 copy-back 去掉就报红。
+                    has_vk = 'gpu-api=vulkan' in cmds
+                    has_copy = 'hwdec=d3d11va-copy' in cmds
+                    if has_vk and has_copy:
+                        say(True, '4K 全屏不出黑斑',
+                            '%s：Vulkan 呈现 + 拷贝式硬解已下发' % k4name[:16])
+                    else:
+                        say(False, '4K 全屏可能出黑斑',
+                            '%s：缺 %s%s（D3D11 全屏/零拷贝在本机会整片黑块）'
+                            % (k4name[:16],
+                               '' if has_vk else 'Vulkan 呈现 ',
+                               '' if has_copy else '拷贝式硬解 '))
                     _kill_pids([x for x in _player_pids(tag) if x not in before4])
                 _kill_pids(new)
             else:

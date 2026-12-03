@@ -961,7 +961,10 @@ _LIGHT_OPTS = {
     'correct-downscaling': True, 'linear-downscaling': True, 'sigmoid-upscaling': False,
     'deband': False, 'dither': 'error-diffusion',
     'tone-mapping': 'bt.2390', 'hdr-compute-peak': False,
-    'hwdec': 'd3d11va', 'vf': '', 'glsl-shaders': '',
+    # 2026-12-03 用户实测「北京卫视4K 全屏有黑斑」：零拷贝硬解（d3d11va）在
+    # Intel UHD 730 上解 10bit HLG 的 P010 帧会出成片黑色块（软解与拷贝式都干净），
+    # 故 4K 一律走 d3d11va-copy；实测两种方式丢帧数一样，没有变卡代价。
+    'hwdec': 'd3d11va-copy', 'vf': '', 'glsl-shaders': '',
     # 4K 是逐行 50p，绝不能跟着普通台开反交错 —— 开了会变 100 帧、核显直接顶不住（实测）
     'deinterlace': 'no',
     'demuxer-max-bytes': 512 * 1024 * 1024, 'demuxer-readahead-secs': 20,
@@ -1306,7 +1309,15 @@ def _kill_ours():
 _LOWCOST_ARGS = [
     '--profile=fast',          # 最轻的渲染组：缩放/抖动全降级（换来不卡）
     '--vo=gpu',                # 传统渲染器，本机核显上比 gpu-next 明显稳
-    '--hwdec=d3d11va',         # 纯硬解，不走 *-copy
+    # 2026-12-03 用户报「北京卫视4K 全屏还有黑斑」：真机截图取证后定位到 **D3D11 全屏呈现**
+    # —— 同一个窗口窗口化时干净，一进全屏就整片黑块（换 Vulkan 呈现后全屏干净）。
+    # 这是 Intel 核显 + D3D11 flip/MPO 合成路径的毛病，跟解码无关，改解码设置治不了。
+    # 所以 4K 窗口一律走 Vulkan 呈现（只有 4K 走，普通台不变）；机器不支持 Vulkan 时
+    # 下面起播会退一步去掉这个参数再开，绝不让 4K 直接播不出来。
+    '--gpu-api=vulkan',
+    '--hwdec=d3d11va-copy',    # 2026-12-03：4K 10bit 不能用零拷贝（d3d11va）——本机 Intel UHD 730
+                               # 上整片出黑块（用户报的「全屏黑斑」），截图取证后确认。
+                               # 换成拷贝式后画面干净，实测丢帧数与零拷贝一致（没有变卡）。
     '--video-sync=audio',      # 2026-12-02 用户报「4K 口型对不上」：desync 是音视频各跑各的时钟，
                                # 实测 25 秒音画偏差从 0.005 秒漂到 1.989 秒，越看越不对。
                                # 改回按音频时钟（音画严格对齐），画面跟不上时由播放器丢帧，不再漂移。
@@ -2818,6 +2829,16 @@ def mpv_play(url, title=''):
                 _mpv['lowcost'] = lowcost
                 alive = _wait_alive(p, 2.4)
                 _remember_core()
+                # 2026-12-03：4K 用 Vulkan 呈现治全屏黑斑；万一这台机器没有 Vulkan
+                # （进程直接退出），把这一条去掉再开一次，别让 4K 变成播不出来。
+                if p.poll() is not None and lowcost and '--gpu-api=vulkan' in args:
+                    log('4K 播放器没接住 Vulkan，退 d3d11 再开一次（全屏可能仍有黑斑）')
+                    _rlog_log('播放器降级', 级别='WARN', 台名=title or '',
+                              原因='本机播放器不支持 Vulkan 呈现，已退回 d3d11（4K 全屏可能有黑斑）')
+                    args = [a for a in args if a != '--gpu-api=vulkan']
+                    p = _spawn(exe, [exe] + args)
+                    _wait_alive(p, 2.4)
+                    _remember_core()
                 if p.poll() is not None:
                     # 2026-12-02：以前这里直接「只喂清单」裸开，等于参数全丢、还静默不报，
                     # 4K 台就是这么糊+卡了整整一版（--dither=yes 非法值把播放器顶掉）。
@@ -2827,7 +2848,7 @@ def mpv_play(url, title=''):
                               原因='参数被播放器拒绝，已退安全最小集（%s）' % (args[-6:] if lowcost else ''))
                     safe = [src or url, '--force-window=yes', '--keep-open=yes',
                             '--input-ipc-server=' + CFG['mpv_pipe'], '--no-terminal',
-                            '--vo=gpu', '--hwdec=d3d11va', '--cache=yes',
+                            '--vo=gpu', '--hwdec=d3d11va-copy', '--cache=yes',
                             '--demuxer-readahead-secs=20', '--demuxer-max-bytes=256MiB',
                             '--scale=spline36', '--dscale=spline36', '--tone-mapping=bt.2390']
                     if title:
