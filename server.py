@@ -840,22 +840,46 @@ def set_player_choice(exe):
 
 
 def _mpv_pipe_cmd(obj):
-    try:
-        with open(CFG['mpv_pipe'], 'wb') as f:
-            f.write((json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8'))
-        return True
-    except Exception:
-        return False
+    """给播放器发一条命令。Windows 命名管道连开连关偶尔会 ERROR_PIPE_BUSY，
+    以前一次失败就当「发不出去」→ 白白重开窗口（换台慢的真凶之一），所以这里重试几次。"""
+    data = (json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8')
+    for i in range(6):
+        try:
+            with open(CFG['mpv_pipe'], 'wb') as f:
+                f.write(data)
+            return True
+        except Exception:
+            time.sleep(0.04 * (i + 1))
+    return False
 
 
-def _mpv_get_prop(prop, timeout=1.2):
+def _mpv_pipe_cmds(objs):
+    """一批命令逐条发（2026-12-03 实测：十几条塞进一次写，前面几条会被吞掉 —
+    实测缩放着色器一直没换成 spline36，4K 就还是卡；一条一条发每条都生效，总耗时也就 0.2 秒）。"""
+    ok = True
+    for o in objs:
+        if not _mpv_pipe_cmd(o):
+            ok = False
+        time.sleep(0.01)
+    return ok
+
+
+_IPC_LOCK = threading.Lock()
+_IPC_SEQ = [100]
+
+
+def _mpv_get_prop(prop, timeout=1.5):
     """读一个 mpv 属性（IPC 双向）。用 r+b 保持连接打开才收得到响应；
-    每条命令独立连接 + request_id，和外壳自己写的 loadfile 命令互不干扰。
     读不到（VLC/PotPlayer 没有 IPC、播放器已退出）就返回 None，绝不误报卡顿。
-    2026-11-30 实测可用属性见 rules/11；dropped-frames 在本机 mpv 不存在，别采。"""
+    2026-11-30 实测可用属性见 rules/11；dropped-frames 在本机 mpv 不存在，别采。
+    2026-12-03（seq=14）：request_id 以前写死 1，跟 _watch_quality 采样撞号，
+    会把别人那条命令的返回值当成自己的（换台时读参数偶发失败就出在这），改成自增号。"""
     try:
+        with _IPC_LOCK:
+            _IPC_SEQ[0] += 1
+            rid = _IPC_SEQ[0]
         with open(CFG['mpv_pipe'], 'r+b', buffering=0) as f:
-            f.write((json.dumps({'command': ['get_property', prop], 'request_id': 1},
+            f.write((json.dumps({'command': ['get_property', prop], 'request_id': rid},
                                 ensure_ascii=False) + '\n').encode('utf-8'))
             f.flush()
             end = time.time() + timeout
@@ -875,8 +899,9 @@ def _mpv_get_prop(prop, timeout=1.2):
                             msg = json.loads(line.decode('utf-8'))
                         except Exception:
                             continue
-                        if msg.get('request_id') == 1 or 'error' in msg:
-                            return msg.get('data') if msg.get('error') == 'success' else None
+                        if msg.get('request_id') != rid:
+                            continue          # 别人的回包（采样线程的），跳过
+                        return msg.get('data') if msg.get('error') == 'success' else None
                 time.sleep(0.03)
     except Exception:
         return None
@@ -885,6 +910,156 @@ def _mpv_get_prop(prop, timeout=1.2):
 
 _mpv_lock = threading.Lock()
 _mpv = {'url': '', 'pid': 0, 'exe': '', 'lowcost': False}
+# ---- 运行时参数切换（seq=14，2026-12-03）--------------------------------------
+# 目标：普通台 ↔ 4K 台不再关窗重开（实测重开 3 秒），改在同一个窗口里改参数（0.2 秒）。
+# 做法：第一次进 4K 台时，把用户播放器自己的这些参数值**原样记下来**（_MPV_SNAP），
+# 套上轻量值；回普通台时逐项还原，保证「普通台和原来一模一样」。
+# 用户播放器配置（Yaoplayer 的 mpv.conf，11 万字节）我们一个字都不改。
+_PROFILE_KEYS = ('vo', 'scale', 'cscale', 'dscale', 'scale-antiring', 'dscale-antiring',
+                 'correct-downscaling', 'linear-downscaling', 'sigmoid-upscaling', 'deband', 'dither',
+                 'tone-mapping', 'hdr-compute-peak', 'hwdec', 'vf', 'glsl-shaders',
+                 'demuxer-max-bytes', 'demuxer-readahead-secs')
+# 2026-12-03 实测两个关键点（都踩过一次）：
+# 1) vo 必须**第一个**改：用户配置里有一组 profile-cond 绑定 current_vo == "gpu-next"，
+#    在 gpu-next 下先写 tone-mapping=bt.2390 会立刻触发那组条件、把色调映射改成 st2094-40
+#    （最吃 GPU 的动态峰值映射），缩放着色器也被带回去 —— 这就是「套了参数还是卡」的真因。
+# 2) 参数必须在 loadfile **之后**套：先套再换片，新片加载时配置里的条件组会重算一遍覆盖掉。
+_LIGHT_OPTS = {
+    'vo': 'gpu',                      # 传统渲染器，本机核显上比 gpu-next 明显稳（seq=13 实测）
+    'scale': 'spline36', 'cscale': 'spline36', 'dscale': 'spline36',
+    'scale-antiring': 0, 'dscale-antiring': 0,   # mpv 内置 fast 档就是这么给的，保持一致
+    'correct-downscaling': True, 'linear-downscaling': True, 'sigmoid-upscaling': False,
+    'deband': False, 'dither': 'error-diffusion',
+    'tone-mapping': 'bt.2390', 'hdr-compute-peak': False,
+    'hwdec': 'd3d11va', 'vf': '', 'glsl-shaders': '',
+    'demuxer-max-bytes': 512 * 1024 * 1024, 'demuxer-readahead-secs': 20,
+}
+_WAVE1 = {k: v for k, v in _LIGHT_OPTS.items()
+          if k in ('tone-mapping', 'hdr-compute-peak', 'dither', 'deband', 'hwdec',
+                   'vf', 'glsl-shaders', 'demuxer-max-bytes', 'demuxer-readahead-secs')}
+_WAVE2 = {k: v for k, v in _LIGHT_OPTS.items()
+          if k in ('scale', 'cscale', 'dscale', 'scale-antiring', 'dscale-antiring',
+                   'correct-downscaling', 'linear-downscaling', 'sigmoid-upscaling')}
+# 校验用：套完必须真的变成这几个值，变不了就老实重开窗口（宁可慢一次，不许糊卡）
+_LIGHT_EXPECT = {'vo': 'gpu', 'scale': 'spline36', 'dither': 'error-diffusion',
+                 'tone-mapping': 'bt.2390'}
+_MPV_SNAP = {}
+
+
+def _wait_new_file(lowcost, timeout=1.0):
+    """loadfile 之后等新片真解码出来再套参数：4K 等画面变 3840 宽，回普通台等画面不再是 3840。
+    等不到也别死等（超时就套，宁可参数早一点也不耽误换台）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        w = _mpv_get_prop('video-params/w')
+        if w:
+            if lowcost and int(w) >= 3800:
+                return True
+            if not lowcost and int(w) < 3800:
+                return True
+        time.sleep(0.05)
+    return False
+
+
+def _snapshot_profile():
+    """换片**之前**记下用户播放器当前这套参数（这时候放的还是老频道，值才是用户自己的）。
+    读不全就返回 False，调用方老实重开窗口。"""
+    if _MPV_SNAP:
+        return True
+    snap = {}
+    for k in _PROFILE_KEYS:
+        v = _mpv_get_prop('options/' + k)
+        if v is None:
+            log('诊断：读不到 options/%s，运行时不认，退回重开' % k)
+            return False
+        snap[k] = v
+    _MPV_SNAP.update(snap)
+    log('诊断：已记下用户原参数 vo=%s scale=%s dither=%s' % (snap.get('vo'), snap.get('scale'), snap.get('dither')))
+    return True
+
+
+def _prop_val(v):
+    # 写回时把 Python 值转成 mpv 认的写法：True/False 要 yes/no，列表要逗号串
+    if isinstance(v, bool):
+        return 'yes' if v else 'no'
+    if isinstance(v, dict):
+        return str(v.get('name') or '')
+    if isinstance(v, list):
+        return ','.join(str(x) for x in v)
+    return v
+
+
+def _norm(v):
+    """回读值归一：hwdec/vf 回读是列表、vo 回读是 {name,enabled,params} 结构，
+    和写入的字符串比不了，统一成字符串再比，否则校验永远不过、白白重开窗口。"""
+    if isinstance(v, dict):
+        return str(v.get('name') or '')
+    if isinstance(v, list):
+        # vo / hwdec 回读有时是「装着一个 {name,...} 的列表」，取名字；纯字符串列表就拼起来
+        if v and isinstance(v[0], dict):
+            return ','.join(str(x.get('name') or '') for x in v)
+        return ','.join(str(x) for x in v).strip(',')
+    return v
+
+
+def _switch_profile(lowcost):
+    """同一个窗口里切「普通台 / 4K 台」这套参数（**必须在 loadfile 之后调**）。
+    套完回读校验，真变成轻量档才返回 True；变不了返回 False（调用方退回重开窗口）。"""
+    if not lowcost:
+        cmds = []
+        if _MPV_SNAP:
+            # 先把渲染器切回去，再还各项参数（顺序反了会被用户配置里绑 vo 的条件组覆盖）
+            if _MPV_SNAP.get('vo'):
+                _mpv_pipe_cmd({'command': ['set_property', 'vo', _norm(_MPV_SNAP['vo'])]})
+                time.sleep(0.05)
+            cmds += [{'command': ['set_property', k, _prop_val(v)]}
+                     for k, v in _MPV_SNAP.items() if k != 'vo']
+            cmds.append({'command': ['set_property', 'video-sync', 'display-vdrop']})
+            _mpv_pipe_cmds(cmds)
+            ok = True
+            for k, want in (('vo', _MPV_SNAP.get('vo')), ('scale', _MPV_SNAP.get('scale')),
+                            ('dither', _MPV_SNAP.get('dither'))):
+                if want is None:
+                    continue
+                got = _mpv_get_prop('options/' + k)
+                if _norm(got) != _norm(want):
+                    log('诊断：还原 %s 没成功（%s≠%s），重开窗口拿回用户配置' % (k, got, want))
+                    ok = False
+                    break
+            if ok:
+                _MPV_SNAP.clear()
+            return ok
+        if _mpv.get('lowcost'):
+            # 这套轻量参数是「带命令行重开」时套上的，没记下用户原值 → 还原不了，
+            # 交给调用方重开窗口把用户自己的配置拿回来（宁可慢一次，不能让人一直看降级画面）
+            return False
+        cmds.append({'command': ['set_property', 'video-sync', 'display-vdrop']})
+        _mpv_pipe_cmds(cmds)
+        return True
+    # 进 4K 分两波套，顺序是踩出来的：
+    #   第一波（渲染器 + 色调映射 + 抖动 + 硬解 + 缓冲）——这一波会触发用户配置里的条件组重算；
+    #   等它算完再套第二波（缩放/降采样）——缩放不在任何条件组的判定里，放最后才不会被冲回 lanczos。
+    # 另外写属性必须用**裸名字**（scale 而不是 options/scale），options/ 前缀的写法实测会被拒。
+    _mpv_pipe_cmd({'command': ['set_property', 'vo', _LIGHT_OPTS['vo']]})
+    _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE1.items()])
+    time.sleep(0.35)
+    _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
+    _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+    for _try in range(3):
+        time.sleep(0.30)
+        bad = []
+        for k, want in _LIGHT_EXPECT.items():
+            got = _mpv_get_prop('options/' + k)
+            if _norm(got) != _norm(want):
+                bad.append('%s=%s(要%s)' % (k, _norm(got), _norm(want)))
+        if not bad:
+            return True
+        log('诊断：轻量参数没站住（%s），再套一次' % '、'.join(bad))
+        _mpv_pipe_cmd({'command': ['set_property', 'vo', _LIGHT_OPTS['vo']]})
+        _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE1.items()])
+        time.sleep(0.25)
+        _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
+    return False
 # 播放流畅度采样状态（2026-11-30）：只在 mpv 系有 IPC 时填，VLC/PotPlayer 永远为空
 _QLOCK = threading.Lock()
 _QUALITY = {'last': None, 'samples': 0, 'title': '', 'at': 0.0, 'kind': '', 'gen': 0,
@@ -893,6 +1068,10 @@ _QUALITY = {'last': None, 'samples': 0, 'title': '', 'at': 0.0, 'kind': '', 'gen
 # 播放器有没有回来拉过某条流（路径 -> 最后时间/状态码）。用来判断「真放出来了没有」。
 _FETCH = {}
 _FETCH_STREAM = ('/live/', '/vod/', '/play/', '/tr/')
+# 直连清单短缓存（seq=14）：换台瞬间播放器会连拉两三次清单，
+# 每次都去运营商重新签址要多等 0.5~1 秒；1.5 秒内直接复用。
+_DPL = {}
+_DPL_T = [0.0]
 
 
 def _ours_alive():
@@ -913,6 +1092,24 @@ def _ours_alive():
         return False
 
 
+def _pipe_pid():
+    """管道那头是哪个 mpv 内核（mpv 自己的 pid 属性）。管道被别的残留窗口占着时，读到的不是我们的。"""
+    v = _mpv_get_prop('pid')
+    return v if isinstance(v, int) and v > 0 else None
+
+
+def _remember_core(tries=8):
+    """记下管道那头的内核 pid（壳进程的 pid 和它不一样，判断复用只认这个）。"""
+    for _ in range(tries):
+        pid = _pipe_pid()
+        if pid:
+            _mpv['core'] = pid
+            return pid
+        time.sleep(0.25)
+    _mpv['core'] = 0
+    return None
+
+
 def _kill_ours():
     pid = _mpv.get('pid')
     if pid:
@@ -922,6 +1119,7 @@ def _kill_ours():
         except Exception:
             pass
     _mpv['pid'] = 0
+    _mpv['core'] = 0
     _mpv['url'] = ''
     _mpv['lowcost'] = False
     with _QLOCK:
@@ -1641,6 +1839,57 @@ def _as_live_ts(u):
     return 'http://127.0.0.1:%d/live/%s.ts?i=%s' % (PORT, m.group(1), m.group(2) or '0')
 
 
+def _wait_alive(p, secs=2.0):
+    """等播放器进程起来（原来死等 1.3 秒，机器快时纯浪费）。活着立刻返回。"""
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        if p.poll() is not None:
+            return False          # 已经退出了，说明参数不对
+        time.sleep(0.15)
+        if p.poll() is None and time.time() - t0 >= 0.45:
+            return True
+    return p.poll() is None
+
+
+def _first_frame_wait(pid, t0, limit=40.0):
+    """等这个播放器真出画面（IPC 的 time-pos 动起来），返回秒数；等不到返回 -1。"""
+    while time.time() - t0 < limit:
+        if _mpv.get('pid') != pid:
+            return -1             # 期间又换台了，这次不算
+        try:
+            tp = _mpv_get_prop('time-pos')
+        except Exception:
+            tp = None
+        if tp and tp > 0.05:
+            return time.time() - t0
+        time.sleep(0.2)
+    return -1
+
+
+def _play_async(u, t, t0):
+    """seq=14：后台起播放器，不阻塞界面；顺手把每段耗时记进日志。"""
+    url = 'http://127.0.0.1:%d%s' % (PORT, u)
+    try:
+        ok, err = mpv_play(url, t)
+    except Exception as e:
+        ok, err = False, str(e)
+    _report.breadcrumb('play:ok' if ok else 'play:fail', ok)
+    if not ok:
+        _rlog_error('播放失败', 片名=t or '', 地址=u, 原因=err or '播放器没起来')
+        _maybe_report('播放失败')
+        return
+    t_start = time.time() - t0
+    pid = _mpv.get('pid')
+    log('交给 MPV：%s %s（启动 %.1f 秒）' % (t or u, u, t_start))
+    ff = _first_frame_wait(pid, t0)
+    if ff > 0:
+        log('换台耗时：%s 出画面 %.1f 秒（其中起播放器 %.1f 秒）' % (t or u, ff, t_start))
+        _rlog_log('换台耗时', 台名=t or '', 总耗时=round(ff, 1), 起播放器=round(t_start, 1))
+    else:
+        log('换台耗时：%s 40 秒内没测到画面（起播放器 %.1f 秒）' % (t or u, t_start))
+    _watch_play(pid, t, u, t0)
+
+
 def mpv_play(url, title=''):
     exe = player_path()
     if not exe:
@@ -1657,23 +1906,69 @@ def mpv_play(url, title=''):
             src = _title_playlist(url, title) if title else url
             if kind == 'mpv':
                 src = _as_direct(url) or src
-                # 命令行参数只在启动时生效：普通台↔4K 台之间切换时降负状态不同，
-                # 关旧窗口重开让新参数生效（关了再开，全程仍只一个窗口）；
-                # 同类台之间状态一致就 loadfile 复用，不闪烁。
-                same_state = bool(_mpv.get('lowcost')) == lowcost
-                if _ours_alive() and same_state and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
-                    if title:
-                        _mpv_pipe_cmd({'command': ['set_property', 'title', title]})
-                    _mpv['url'] = url
-                    _watch_quality(_mpv.get('pid'), title, kind)   # 换台重开一轮流畅度采样
-                    return True, ''
+                # seq=14（2026-12-03）：普通台和 4K 台合并到**同一个窗口**，参数改走运行时。
+                # 以前 4K/普通两套命令行参数，只能关旧窗口重开，实测重开要 3 秒（用户体感 10 秒）；
+                # mpv 的 options/* 运行时能读能写，于是先记下用户播放器原来的值，进 4K 套轻量参数，
+                # 回普通台再原样还原，全程 loadfile 换台（实测 0.2~0.3 秒）。
+                if _ours_alive():
+                    log('诊断：播放器在（pid=%s），尝试运行时切参数' % _mpv.get('pid'))
+                else:
+                    log('诊断：播放器不在（pid=%s）→ 重开' % _mpv.get('pid'))
+                # 只探一次活（tasklist 一次约 0.2 秒，探两次既慢又可能前后不一致）
+                _alive = _ours_alive()
+                _owner = _pipe_pid() if _alive else None
+                _mine = _mpv.get('core') or _mpv.get('pid')
+                if _alive and _owner and _mine and _owner != _mine:
+                    # 2026-12-03 实测：Yaoplayer 是「壳 + 内核」两个进程，壳的 pid 和管道的
+                    # pid 天生不同。所以只和记下来的**内核** pid 比；真不是同一个才认定被
+                    # 别的残留窗口占着（以前测试/崩溃留下的内核没退）。
+                    log('诊断：管道属于另一个播放器（%s≠%s），先清掉它' % (_owner, _mpv.get('pid')))
+                    try:
+                        subprocess.run(['C:\\Windows\\System32\\taskkill.exe', '/PID', str(_owner),
+                                        '/T', '/F'], capture_output=True, timeout=10,
+                                       creationflags=0x08000000)
+                    except Exception:
+                        pass
+                    _alive = False
+                    _mpv['pid'] = 0
+                # 换台要动的只有「普通 / 4K 两套参数」：换片前先记下用户老频道那套值，
+                # 换片**之后**再套（顺序反了会被用户配置里的条件组覆盖，实测踩过）。
+                _same = not _alive or (lowcost == bool(_mpv.get('lowcost')))
+                _snap_ok = True
+                if _alive and not _same and lowcost:
+                    _snap_ok = _snapshot_profile()
+                    if not _snap_ok:
+                        log('诊断：读不到用户原参数 → 重开')
+                if _alive and _snap_ok and _mpv_pipe_cmd({'command': ['loadfile', src or url]}):
+                    if not _same:
+                        _wait_new_file(lowcost, 2.0)
+                        if not _switch_profile(lowcost):
+                            log('诊断：这套参数运行时不认 → 重开')
+                            _kill_ours()
+                            _MPV_SNAP.clear()
+                        else:
+                            if title:
+                                _mpv_pipe_cmd({'command': ['set_property', 'title', title]})
+                            _mpv['url'] = url
+                            _mpv['lowcost'] = lowcost
+                            _watch_quality(_mpv.get('pid'), title, kind)   # 换台重开一轮流畅度采样
+                            return True, ''
+                    else:
+                        if title:
+                            _mpv_pipe_cmd({'command': ['set_property', 'title', title]})
+                        _mpv['url'] = url
+                        _watch_quality(_mpv.get('pid'), title, kind)
+                        return True, ''
                 _kill_ours()
+                _MPV_SNAP.clear()
                 args = [src or url, '--force-window=yes', '--keep-open=yes',
                         '--input-ipc-server=' + CFG['mpv_pipe'], '--no-terminal']
                 if title:
                     args.append('--title=' + title)
                 if lowcost:
-                    # 4K：社区推荐的降负组合，只走命令行，不改用户播放器配置文件
+                    # 冷启动直接开在 4K 台：走 seq=13 已验证的那套命令行参数（vo=gpu + 轻量档），
+                    # 别让新窗口先用 Yaoplayer 重型默认跑几秒再改（那样开头就是卡的）。
+                    # 这样起的窗口没记下用户原参数，之后切回普通台会重开一次把配置拿回来。
                     args.extend(_LOWCOST_ARGS)
                 else:
                     # seq=9：普通台改「按显示器时钟走、落后就丢帧」。
@@ -1694,7 +1989,8 @@ def mpv_play(url, title=''):
                     args.append('--mute=yes')
                 p = _spawn(exe, [exe] + args)
                 _mpv['lowcost'] = lowcost
-                time.sleep(1.3)
+                alive = _wait_alive(p, 2.4)
+                _remember_core()
                 if p.poll() is not None:
                     # 2026-12-02：以前这里直接「只喂清单」裸开，等于参数全丢、还静默不报，
                     # 4K 台就是这么糊+卡了整整一版（--dither=yes 非法值把播放器顶掉）。
@@ -1712,11 +2008,17 @@ def mpv_play(url, title=''):
                     if os.environ.get('IPTV_MUTE') == '1':
                         safe.append('--mute=yes')
                     p = _spawn(exe, [exe] + safe)
-                    time.sleep(1.3)
+                    _wait_alive(p, 2.4)
+                    _remember_core()
                     if p.poll() is None:
                         _watch_quality(p.pid, title, kind)
                 else:
                     _watch_quality(p.pid, title, kind)
+                    if lowcost:
+                        # 命令行这套就是轻量档，但**没记下用户原参数**，标记一下：
+                        # 切回普通台时好老实重开一次（_switch_profile 会返回 False）
+                        _MPV_SNAP.clear()
+                        _mpv['lowcost'] = True
             else:
                 # VLC / PotPlayer 等：先关掉自己上次开的，再开新的，永远只一个（无 IPC，不采样）
                 _kill_ours()
@@ -2687,12 +2989,24 @@ class Handler(BaseHTTPRequestHandler):
             if m and PROV.caps.get('seg') and os.environ.get('IPTV_DIRECT', '1') != '0':
                 # 直连清单：片地址换回运营商原始签名地址，播放器自己去 CDN 取
                 idx = int((q.get('i') or ['0'])[0] or 0)
+                key = (m.group(1), idx)
+                now = time.time()
+                hit = _DPL.get(key)
+                if hit and now - hit[0] < 1.5:
+                    # seq=14：3 秒内同一台重复要清单直接给（换台时播放器会连拉两三次，
+                    # 每次都去向运营商重新签址，光这一项就能多等 0.5~1 秒）
+                    self._send(200, hit[1], 'application/vnd.apple.mpegurl')
+                    return
                 body = PROV.live_variant(m.group(1), idx, host)
                 try:
                     body = _drop_newest_segment(_drop_newest_segment(body))
                 except Exception:
                     pass
                 body = _unwrap_segments(body)
+                if now - _DPL_T[0] > 60:
+                    _DPL.clear()
+                    _DPL_T[0] = now
+                _DPL[key] = (now, body)
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
@@ -2850,16 +3164,12 @@ class Handler(BaseHTTPRequestHandler):
                                   地址=u, 原因=str(chk.get('msg') or '')[:160])
                 t0 = time.time()
                 _report.breadcrumb('play:start')
-                ok, err = mpv_play('http://127.0.0.1:%d%s' % (PORT, u), t)
-                _report.breadcrumb('play:ok' if ok else 'play:fail', ok)
-                if ok:
-                    log('交给 MPV：%s %s' % (t or u, u))
-                    _watch_play(_mpv.get('pid'), t, u, t0)
-                else:
-                    # 真放不出来才记账（不预判、不改 UI）：诊断接口 /api/diag 的 errors 里能看到
-                    _rlog_error('播放失败', 片名=t or '', 地址=u, 原因=err or '播放器没起来')
-                    _maybe_report('播放失败')
-                self._json({'ok': ok, 'err': err})
+                # seq=14（2026-12-03 用户报「换台等约 10 秒」）：
+                # 起播放器要 kill 旧窗口 + 起新窗口，同步做的话界面会跟着卡 1.5~3 秒，
+                # 用户体感全算在「换台」上。改成后台线程起，接口立刻回，
+                # 并在日志里逐段记耗时（请求→播放器起来→出第一帧），下次再慢有据可查。
+                threading.Thread(target=_play_async, args=(u, t, t0), daemon=True).start()
+                self._json({'ok': True, 'err': ''})
                 return
 
             self._send(404, 'unknown path: %s' % path)
