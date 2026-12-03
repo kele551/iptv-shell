@@ -2141,7 +2141,12 @@ def mpv_play(url, title=''):
                     #      hwdec=auto-copy 后立刻 50.0 帧、丢帧 1 且不再增长 —— 这就是「卡」的根。
                     #      拷贝式解码多一次回拷，但 1080p 完全吃得住，换来电视一样的 50 帧。
                     args.extend(['--video-sync=display-resample', '--deinterlace=yes',
-                                 '--hwdec=auto-copy'])
+                                 '--hwdec=auto-copy',
+                                 # ④ 口号是「像看电视一样流畅」，流畅优先于清晰度：
+                                 #    普通台统一用中档缩放（spline36 仍是高质量档），色度双线性、
+                                 #    关去色带，把算力全留给 50 帧反交错输出。实测 50.0 帧、0 丢帧。
+                                 '--scale=spline36', '--cscale=bilinear', '--dscale=bilinear',
+                                 '--deband=no'])
                     # seq=12：普通台也给一点缓冲（原来只有 4K 给）。上游偶尔要等半片写完
                     # （外壳会把片拿全再发，最多等 1~2 秒），缓冲不够就会顶到播放头上。
                     args.extend(['--cache=yes', '--cache-secs=15',
