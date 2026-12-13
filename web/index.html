@@ -59,6 +59,11 @@ input:focus{border-color:var(--blue)}
 .row{display:flex;align-items:center;gap:var(--sp-100);padding:10px var(--sp-100);margin-bottom:0;border-radius:0;cursor:pointer;background:transparent;border-bottom:1px solid var(--line-soft);content-visibility:auto;contain-intrinsic-size:auto 64px;transition:background-color var(--dur) var(--ease)}
 .row:hover{background:var(--bg-1)}
 .row .num{width:30px;flex:none;color:var(--ink-4);font-weight:500;font-variant-numeric:tabular-nums;font-size:var(--fs-xs);line-height:var(--lh-xs);text-align:center}
+.lgow{position:relative;width:48px;height:48px;flex:none;border-radius:9px;background:var(--bg-2);overflow:hidden}
+.lgow .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:22px;line-height:1;color:var(--ink-3)}
+.lgow img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.lgow.ok .ph{display:none}
+.epg .hd .lgow{width:40px;height:40px;border-radius:8px}
 .row .main{min-width:0;flex:1}
 .row .n{font-size:var(--fs-base);line-height:var(--lh-base);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row .s{font-size:var(--fs-sm);line-height:var(--lh-sm);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
@@ -391,6 +396,12 @@ aside::-webkit-scrollbar-track,.list::-webkit-scrollbar-track,#epgBody::-webkit-
 </dialog>
 <script>
 const $=id=>document.getElementById(id);
+// 台标加载失败先重试两次（网络抖一下不至于永远留个「C」），三次都不行才退回首字徽章
+function lgRetry(el){
+  const n=+(el.dataset.r||0);
+  if(n<2){el.dataset.r=n+1;setTimeout(()=>{el.src=el.src.replace(/&r=\d+/,'')+'&r='+Date.now();},900*(n+1));}
+  else el.remove();
+}
 let tab='live', cat='@全部', live=null, vod=[], vodCats=[], seen=[], vodType='全部', vodTypes={};
 let rpDay=1, rpData=null, rpWant=null;
 let vodBands={}, vodBand='', vodFk=false, vodTags=[], vodSort='', vodTag='';
@@ -403,7 +414,9 @@ function save(){localStorage.setItem('iptv.fav.live',JSON.stringify(favLive));
 function toast(t,err){const el=$('toast');el.textContent=t;el.className='toast on'+(err?' err':'');clearTimeout(el._t);el._t=setTimeout(()=>el.className='toast',2400);}
 function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
 async function openEpg(code,name){
-  const p=$('epg');$('epgName').textContent=name+' · 今天节目单';
+  const p=$('epg');$('epgName').innerHTML='<div class="lgow"><span class="ph">'+esc((name||'？').slice(0,1))+'</span>'
+    +'<img alt="" src="/logo?name='+encodeURIComponent(name||'')+'" onerror="lgRetry(this)" onload="this.parentElement.classList.add(\'ok\')"></div>'
+    +esc(name)+' · 今天节目单';
   $('epgBody').innerHTML='<div class="empty">读取中…</div>';p.classList.add('on');
   try{
     const info=await j('/epg?code='+code);
@@ -726,6 +739,8 @@ function drawList(){
       const fav=favLive.includes('live:'+c.code);
       rows.push('<div class="row" data-p="/ch/'+c.code+'.m3u8" data-t="'+esc(c.name)+'" data-k="live:'+c.code+'" data-kind="live">'
         +'<div class="num">'+esc(c.num)+'</div>'
+        +'<div class="lgow"><span class="ph">'+esc((c.name||'？').slice(0,1))+'</span>'
+        +(c.logo?'<img loading="lazy" alt="" src="/logo?u='+encodeURIComponent(c.logo)+'" onerror="lgRetry(this)" onload="this.parentElement.classList.add(\'ok\')">':'<img loading="lazy" alt="" src="/logo?name='+encodeURIComponent(c.name||'')+'" onerror="lgRetry(this)" onload="this.parentElement.classList.add(\'ok\')">')+'</div>'
         +'<div class="star'+(fav?' on':'')+'" data-f="live:'+c.code+'">'+(fav?'<svg class="ico"><use href="#i-star-on"/></svg>':'<svg class="ico"><use href="#i-star"/></svg>')+'</div>'
         +'<div class="main"><div class="n">'+esc(c.name)+'</div>'
         +'<div class="s">'+(c.cur?esc(c.cur)+'　'+esc(c.cur_start||'')+'-'+esc(c.cur_end||''):'（暂无节目单）')+hbOf(c.code)+'</div>'+progress(c)+'</div>'

@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -458,6 +459,7 @@ LOGO_MAX_BYTES = 30 * 1024 * 1024            # 缓存上限 30MB，超出按最�
 LOGO_TIMEOUT = 4                             # 单次网络取图超时（秒）；404 响应很快，超时只发生在网络不通
 _LOGO_CDN = 'https://raw.githubusercontent.com/fanmingming/live/main/tv/{}.png'
 _LOGO_LOCK = threading.Lock()
+_LOGO_SEM = threading.BoundedSemaphore(5)     # 同时最多 5 个出网取图，别把 CDN 打成限流
 _LOGO_INFLIGHT = {}                          # 变体名 -> threading.Event（同台并发只飞一次）
 _LOGO_MISS = {}                              # 变体名 -> 失败时间戳（负缓存，6 小时内不再打扰 CDN）
 _LOGO_MISS_TTL = 6 * 3600
@@ -544,12 +546,17 @@ def _logo_variants(name):
         head, tail = mm.group(1).upper(), mm.group(2)
         if head == 'CCTV':
             num = re.match(r'^(\d+)(\+?)(.*)$', tail)
-            if num:                                          # CCTV-4K → CCTV4K / CCTV4
+            if num:                                          # CCTV4中文国际欧洲 → CCTV4欧洲 先试，别退成通用 CCTV4
                 n, plus, rest = num.group(1), num.group(2), num.group(3)
+                if rest:
+                    # 地区/语种写在中段：CCTV4中文国际欧洲 → 欧洲；CCTV17农业农村 → 保留编号就够了
+                    area = rest.replace('中文国际', '').replace('国际', '')
+                    if area and area != rest:
+                        add(high, 'CCTV' + n + plus + area)
+                    if rest in _LOGO_CCTV_ALIAS:
+                        add(high, 'CCTV' + _LOGO_CCTV_ALIAS[rest])
                 add(high, 'CCTV' + n + plus)
                 add(high, 'CCTV' + n)
-                if rest and rest in _LOGO_CCTV_ALIAS:        # CCTV17农业 → CCTV17
-                    add(high, 'CCTV' + _LOGO_CCTV_ALIAS[rest])
             if tail in _LOGO_CCTV_ALIAS:                     # CCTV-少儿 → CCTV14
                 add(high, 'CCTV' + _LOGO_CCTV_ALIAS[tail])
     for k in (raw, flat, base):                              # 别名表
@@ -595,18 +602,21 @@ def _logo_sweep():
 
 
 def _logo_fetch_url(u):
-    """直接取一个图 URL（清单 tvg-logo 透传），验文件头，成功返回 (bytes, ct)"""
+    """直接取一个图 URL（清单 tvg-logo 透传），验文件头，成功返回 (bytes, ct, None)"""
     if not u or not u.startswith(('http://', 'https://')):
-        return None, None
+        return None, None, 'bad'
     try:
         req = urllib.request.Request(u, headers={'User-Agent': 'IPTVShell/1.1'})
         with urllib.request.urlopen(req, timeout=LOGO_TIMEOUT) as r:
             data = r.read(512 * 1024)
         if _logo_img_ok(data):
-            return data, _logo_ct(data)
+            return data, _logo_ct(data), None
+        return None, None, 'bad'
+    except urllib.error.HTTPError as e:
+        # 只有「库里确实没有这张图」才值得记失败；429/5xx 是限流，一会儿就能好
+        return None, None, ('404' if e.code in (403, 404) else 'retry')
     except Exception:
-        pass
-    return None, None
+        return None, None, 'retry'
 
 
 def _logo_read_cache(variants):
@@ -662,23 +672,33 @@ def _logo_fetch_name(name):
             return hit
         return None, None
     try:
-        for v in variants:
-            data, ct = _logo_fetch_url(_LOGO_CDN.format(urllib.parse.quote(v)))
-            if data:
-                try:
-                    with open(_logo_cache_path(v), 'wb') as f:
-                        f.write(data)
-                except Exception:
-                    pass
-                with _LOGO_LOCK:
-                    _LOGO_MISS.pop(v, None)
-                if (_LOGO_FETCH_COUNT[0] + 1) % _LOGO_SWEEP_EVERY == 0:
-                    threading.Thread(target=_logo_sweep, daemon=True).start()
-                _LOGO_FETCH_COUNT[0] += 1
-                return data, ct
+        dead = []                                 # 确认「库里没有」的候选，才记负缓存
+        for attempt in (0, 1):                    # raw.githubusercontent 偶尔 429/超时，整轮重试一次
+            for v in variants:
+                if attempt == 0 and v in dead:
+                    continue
+                with _LOGO_SEM:
+                    data, ct, err = _logo_fetch_url(_LOGO_CDN.format(urllib.parse.quote(v)))
+                if data:
+                    try:
+                        with open(_logo_cache_path(v), 'wb') as f:
+                            f.write(data)
+                    except Exception:
+                        pass
+                    with _LOGO_LOCK:
+                        _LOGO_MISS.pop(v, None)
+                    if (_LOGO_FETCH_COUNT[0] + 1) % _LOGO_SWEEP_EVERY == 0:
+                        threading.Thread(target=_logo_sweep, daemon=True).start()
+                    _LOGO_FETCH_COUNT[0] += 1
+                    return data, ct
+                if err == '404':
+                    dead.append(v)
+            if attempt == 0:
+                time.sleep(0.3)
         with _LOGO_LOCK:
             for v in variants:
-                _LOGO_MISS[v] = time.time()
+                if v in dead or len(dead) == len(variants):
+                    _LOGO_MISS[v] = time.time()    # 全部候选都 404 才整体记失败
         return None, None
     finally:
         ev.set()                             # 先唤醒等待方，再摘掉在飞标记
@@ -4141,7 +4161,7 @@ class Handler(BaseHTTPRequestHandler):
                 u = urllib.parse.unquote((q.get('u') or [''])[0]).strip()
                 data, ct = (None, None)
                 if u and u.startswith(('http://', 'https://')):
-                    data, ct = _logo_fetch_url(u)
+                    data, ct, _err = _logo_fetch_url(u)
                 elif nm:
                     data, ct = _logo_fetch_name(nm)
                 if not data:
