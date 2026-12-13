@@ -17,6 +17,7 @@
 """
 import base64
 import glob
+import hashlib
 import importlib.util
 import json
 import os
@@ -442,9 +443,277 @@ def _channels_now():
             'group': c.get('group') or '未分组',
             'num': c.get('num') or '',
             'url': c.get('url') or '',
+            'logo': str(c.get('logo') or ''),
         })
     rows = [r for r in rows if r['code']]
     return rows
+
+
+# ── 台标（零体积方案）：包内不带一张图，运行时按台名取公开台标库 ─────────
+# 页面按需请求 /logo?name=<台名>（或 /logo?u=<清单里的 tvg-logo 直链>）。
+# 服务端先查本机缓存（logos/），未命中再从公开台标库取，落盘缓存并做 LRU 上限清理；
+# 拉不到就回 404，前端露出「首字灰徽章」占位。对放片零影响、对体积零负担。
+LOGO_DIR = os.path.join(CACHE_DIR, 'logos')
+LOGO_MAX_BYTES = 30 * 1024 * 1024            # 缓存上限 30MB，超出按最久未用清理
+LOGO_TIMEOUT = 4                             # 单次网络取图超时（秒）；404 响应很快，超时只发生在网络不通
+_LOGO_CDN = 'https://raw.githubusercontent.com/fanmingming/live/main/tv/{}.png'
+_LOGO_LOCK = threading.Lock()
+_LOGO_INFLIGHT = {}                          # 变体名 -> threading.Event（同台并发只飞一次）
+_LOGO_MISS = {}                              # 变体名 -> 失败时间戳（负缓存，6 小时内不再打扰 CDN）
+_LOGO_MISS_TTL = 6 * 3600
+_LOGO_SUFFIX = ('超高清', '高清', '标清', '蓝光', '4K', '8K', '综合', '精编')
+_LOGO_FETCH_COUNT = [0]
+_LOGO_SWEEP_EVERY = 20
+
+
+def _logo_img_ok(data):
+    """按文件头判别是不是真图（有些 404 页面返回 200 + HTML，必须挡掉）"""
+    if not data or len(data) < 12:
+        return False
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return True
+    if data[:3] == b'\xff\xd8\xff':
+        return True
+    if data[:4] == b'GIF8':
+        return True
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return True
+    return False
+
+
+def _logo_ct(data):
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'image/png'
+    if data[:3] == b'\xff\xd8\xff':
+        return 'image/jpeg'
+    if data[:4] == b'GIF8':
+        return 'image/gif'
+    return 'image/webp'
+
+
+_LOGO_TAIL = ('卫视', '频道', '电视台')        # 台名尾巴上不影响认图的后缀
+_LOGO_CCTV_ALIAS = {
+    '少儿': '14', '新闻': '13', '财经': '2', '综艺': '3', '体育': '5', '电影': '6',
+    '电视剧': '8', '纪录': '9', '记录': '9', '科教': '10', '戏曲': '11',
+    '社会与法': '12', '法制': '12', '音乐': '15', '农业': '17', '农业农村': '17',
+}
+_LOGO_ALIAS = {
+    'CCTV4中文国际欧洲': 'CCTV4欧洲', 'CCTV4中文国际美洲': 'CCTV4美洲',
+    'CCTV4中文国际': 'CCTV4',
+    'CGTN英语': 'CGTN', 'CGTN英文纪录': 'CGTNDoc', 'CGTN纪录片': 'CGTNDoc',
+    'CGTN西班牙语': 'CGTN西语', 'CGTN阿拉伯语': 'CGTN阿语',
+}
+
+
+def _logo_variants(name):
+    """台名 → 台标库候选名（有序去重）。台标库按台名精确匹配且大小写敏感：
+    CCTV1 命中、cctv1 不命中，所以要出多个候选依次试。
+
+    2026-12-13 用户报「台标全是 C」：原来只去画质后缀，像 CCTV4中文国际欧洲、
+    CGTN英语、CCTV-4K、CCTV17农业这种名字一个都认不出来，于是整片首字占位。
+    现在按「拍平 → 去副缀 → 央视按编号/中文名归位 → 别名表」逐级生成候选。"""
+    raw = (name or '').strip()
+    high, low = [], []                      # high 先试（最像库里的名字），low 兜底
+
+    def add(bag, v):
+        v = (v or '').strip()
+        if v and v not in bag:
+            bag.append(v)
+
+    s = re.sub(r'[（(【\[].*?[）)】\]]', '', raw).strip()    # 去括注：（备用）等
+    flat = re.sub(r'[\s\-_·]+', '', s)                      # CCTV-1 → CCTV1
+    base = flat
+    changed = True
+    while changed:                                          # 去画质副缀：CCTV5高清 → CCTV5（可连续：湖南卫视4K超高清）
+        changed = False
+        for suf in _LOGO_SUFFIX:
+            if base.endswith(suf) and len(base) > len(suf):
+                cut = base[:-len(suf)]
+                if cut in ('CCTV', 'CGTN'):                 # 别把 CCTV-4K 削成 CCTV
+                    continue
+                base = cut
+                changed = True
+                break
+    add(high, base)
+    for suf in _LOGO_TAIL:                                  # 去尾巴：山东教育卫视 → 山东教育
+        if base.endswith(suf) and len(base) > len(suf) + 1:
+            add(high, base[:-len(suf)])
+            break
+    mm = re.match(r'^(CCTV|CGTN)[- _]?(.+)$', base, re.I)
+    if mm:
+        head, tail = mm.group(1).upper(), mm.group(2)
+        if head == 'CCTV':
+            num = re.match(r'^(\d+)(\+?)(.*)$', tail)
+            if num:                                          # CCTV-4K → CCTV4K / CCTV4
+                n, plus, rest = num.group(1), num.group(2), num.group(3)
+                add(high, 'CCTV' + n + plus)
+                add(high, 'CCTV' + n)
+                if rest and rest in _LOGO_CCTV_ALIAS:        # CCTV17农业 → CCTV17
+                    add(high, 'CCTV' + _LOGO_CCTV_ALIAS[rest])
+            if tail in _LOGO_CCTV_ALIAS:                     # CCTV-少儿 → CCTV14
+                add(high, 'CCTV' + _LOGO_CCTV_ALIAS[tail])
+    for k in (raw, flat, base):                              # 别名表
+        add(high, _LOGO_ALIAS.get(k))
+    for v in (flat, s, raw, base.upper()):                   # 兜底：原名/大写
+        add(low, v)
+    outs = high[:]
+    for v in low:
+        if v not in outs:
+            outs.append(v)
+    return outs[:10]
+
+
+def _logo_cache_path(variant):
+    return os.path.join(LOGO_DIR, hashlib.sha1(variant.encode('utf-8')).hexdigest() + '.img')
+
+
+def _logo_sweep():
+    """缓存超 30MB 时按最后使用时间从旧到新删（LRU）"""
+    try:
+        items, total = [], 0
+        for fn in os.listdir(LOGO_DIR):
+            fp = os.path.join(LOGO_DIR, fn)
+            try:
+                st = os.stat(fp)
+                items.append((st.st_mtime, st.st_size, fp))
+                total += st.st_size
+            except OSError:
+                pass
+        if total <= LOGO_MAX_BYTES:
+            return
+        items.sort()
+        for _, size, fp in items:
+            if total <= LOGO_MAX_BYTES:
+                break
+            try:
+                os.remove(fp)
+                total -= size
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _logo_fetch_url(u):
+    """直接取一个图 URL（清单 tvg-logo 透传），验文件头，成功返回 (bytes, ct)"""
+    if not u or not u.startswith(('http://', 'https://')):
+        return None, None
+    try:
+        req = urllib.request.Request(u, headers={'User-Agent': 'IPTVShell/1.1'})
+        with urllib.request.urlopen(req, timeout=LOGO_TIMEOUT) as r:
+            data = r.read(512 * 1024)
+        if _logo_img_ok(data):
+            return data, _logo_ct(data)
+    except Exception:
+        pass
+    return None, None
+
+
+def _logo_read_cache(variants):
+    for v in variants:
+        fp = _logo_cache_path(v)
+        try:
+            if os.path.isfile(fp):
+                os.utime(fp, None)          # 刷新 mtime，当作 LRU 的「最近使用」
+                with open(fp, 'rb') as f:
+                    data = f.read()
+                if _logo_img_ok(data):
+                    return data, _logo_ct(data)
+        except Exception:
+            pass
+    return None, None
+
+
+def _logo_fetch_name(name):
+    """按台名取台标：缓存命中直接回；未命中走 CDN 多候选；同台并发只飞一次。"""
+    if not name:
+        return None, None
+    variants = _logo_variants(name)
+    try:
+        os.makedirs(LOGO_DIR, exist_ok=True)
+    except Exception:
+        pass
+    hit = _logo_read_cache(variants)
+    if hit[0]:
+        return hit
+    mine = False
+    with _LOGO_LOCK:
+        now = time.time()
+        # 只跳过「这段时间自己试过且失败」的那几个候选，别的候选照试；
+        # 原来只要有任意一个候选在负缓存里就整台放弃，一个新候选被旧失败拖死。
+        variants = [v for v in variants
+                    if not (_LOGO_MISS.get(v) and now - _LOGO_MISS[v] < _LOGO_MISS_TTL)]
+        if not variants:
+            return None, None
+        ev = None
+        for v in variants:
+            if v in _LOGO_INFLIGHT:
+                ev = _LOGO_INFLIGHT[v]
+                break
+        if ev is None:
+            ev = threading.Event()
+            for v in variants:
+                _LOGO_INFLIGHT[v] = ev
+            mine = True
+    if not mine:
+        ev.wait(12)                          # 别的线程在取，等它落盘后重读缓存
+        hit = _logo_read_cache(variants)
+        if hit[0]:
+            return hit
+        return None, None
+    try:
+        for v in variants:
+            data, ct = _logo_fetch_url(_LOGO_CDN.format(urllib.parse.quote(v)))
+            if data:
+                try:
+                    with open(_logo_cache_path(v), 'wb') as f:
+                        f.write(data)
+                except Exception:
+                    pass
+                with _LOGO_LOCK:
+                    _LOGO_MISS.pop(v, None)
+                if (_LOGO_FETCH_COUNT[0] + 1) % _LOGO_SWEEP_EVERY == 0:
+                    threading.Thread(target=_logo_sweep, daemon=True).start()
+                _LOGO_FETCH_COUNT[0] += 1
+                return data, ct
+        with _LOGO_LOCK:
+            for v in variants:
+                _LOGO_MISS[v] = time.time()
+        return None, None
+    finally:
+        ev.set()                             # 先唤醒等待方，再摘掉在飞标记
+        with _LOGO_LOCK:
+            for v in variants:
+                if _LOGO_INFLIGHT.get(v) is ev:
+                    _LOGO_INFLIGHT.pop(v, None)
+
+
+def _logo_prefetch_loop():
+    """启动后台预取台标（2026-12-03 用户报「台标不显示」：不是取不到，是 CDN 一枚要
+    5 秒+，浏览到哪才取到哪，前面看到的全是首字占位）。外壳一开就把全部台标按台名
+    拉进缓存，用户浏览时零等待；命中缓存的台直接跳过，一小时巡一遍等 miss 过期重试。"""
+    time.sleep(10)                           # 等线路先起来
+    while True:
+        try:
+            rows = ensure_channels()
+        except Exception:
+            rows = []
+        seen = set()
+        names = []
+        for r in rows:
+            n = r.get('name') or ''
+            v = _logo_variants(n)
+            key = v[0] if v else n
+            if n and key not in seen:
+                seen.add(key)
+                names.append(n)
+        for n in names:
+            try:
+                _logo_fetch_name(n)
+            except Exception:
+                pass
+            time.sleep(0.15)                 # 对 CDN 客气点，别打爆
+        time.sleep(3600)
 
 
 def ensure_channels(force=False):
@@ -628,6 +897,7 @@ def build_live_json():
             'cur': info.get('cur') or '', 'cur_start': info.get('cur_start') or '',
             'cur_end': info.get('cur_end') or '', 'next': info.get('next') or '',
             'next_start': info.get('next_start') or '',
+            'logo': r.get('logo') or '',
         })
     out = []
     for g, items in groups.items():
@@ -1003,7 +1273,7 @@ def _light_guard():
             if k in _WAVE2:
                 continue
             _mpv_pipe_cmd({'command': ['set_property', k, _prop_val(_LIGHT_OPTS[k])]})
-        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'display-vdrop']})
 
 
 def _start_light_guard():
@@ -1028,7 +1298,7 @@ def _enforce_light(timeout=6.0):
         _mpv_pipe_cmd({'command': ['set_property', 'vo', _LIGHT_OPTS['vo']]})
         _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE1.items()])
         _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
-        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+        _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'display-vdrop']})
         time.sleep(0.45)
         bad = []
         for k, want in _LIGHT_EXPECT.items():
@@ -1146,7 +1416,7 @@ def _switch_profile(lowcost):
     _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE1.items()])
     time.sleep(0.35)
     _mpv_pipe_cmds([{'command': ['set_property', k, _prop_val(v)]} for k, v in _WAVE2.items()])
-    _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'audio']})
+    _mpv_pipe_cmd({'command': ['set_property', 'video-sync', 'display-vdrop']})
     for _try in range(3):
         time.sleep(0.30)
         bad = []
@@ -1318,9 +1588,11 @@ _LOWCOST_ARGS = [
     '--hwdec=d3d11va-copy',    # 2026-12-03：4K 10bit 不能用零拷贝（d3d11va）——本机 Intel UHD 730
                                # 上整片出黑块（用户报的「全屏黑斑」），截图取证后确认。
                                # 换成拷贝式后画面干净，实测丢帧数与零拷贝一致（没有变卡）。
-    '--video-sync=audio',      # 2026-12-02 用户报「4K 口型对不上」：desync 是音视频各跑各的时钟，
-                               # 实测 25 秒音画偏差从 0.005 秒漂到 1.989 秒，越看越不对。
-                               # 改回按音频时钟（音画严格对齐），画面跟不上时由播放器丢帧，不再漂移。
+    '--video-sync=display-vdrop',   # 2026-12-03 晚：4K 台「口型对不上」复测定案。audio 模式实测
+                               # avsync 60 秒从 0.99 漂到 2.17 秒（用户看的就是音画不同步）；
+                               # desync / display-resample 早年已否（漂 2 秒 / 0.4→1.55）。
+                               # display-vdrop（普通台 seq=9 同款）实测 avsync 锁死 0.008~0.018；
+                               # 流时钟斜率 1.000，排除源头时钟偏差，是同步语义问题。
     '--cache=yes',             # 4K 分片 28 MB 一片，缓冲给足，别在网络抖一下时也去丢帧
     '--demuxer-readahead-secs=20',
     '--demuxer-max-bytes=512MiB',
@@ -3864,6 +4136,21 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, data, ct, {'Cache-Control': 'public, max-age=604800'})
                 return
 
+            if path == '/logo':
+                nm = urllib.parse.unquote((q.get('name') or [''])[0]).strip()
+                u = urllib.parse.unquote((q.get('u') or [''])[0]).strip()
+                data, ct = (None, None)
+                if u and u.startswith(('http://', 'https://')):
+                    data, ct = _logo_fetch_url(u)
+                elif nm:
+                    data, ct = _logo_fetch_name(nm)
+                if not data:
+                    self._send(404, b'', 'image/png')
+                else:
+                    self._send(200, data, ct or 'image/png',
+                               {'Cache-Control': 'public, max-age=604800'})
+                return
+
             if path == '/api/vod.json':
                 meta = PROV.vod_meta()
                 meta.setdefault('total', 0)
@@ -4209,6 +4496,7 @@ def main():
     threading.Thread(target=_background, daemon=True).start()
     threading.Thread(target=_health_loop, daemon=True).start()   # 全量可播性巡检（低并发）
     threading.Thread(target=_page_watch_loop, daemon=True).start()   # 页面关了自动退出（seq=15）
+    threading.Thread(target=_logo_prefetch_loop, daemon=True).start()   # 台标后台预取（seq=25）
 
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
     log('外壳已启动：版本=%s  线路=%s  端口=%d  频道=%d  点播=%s'
