@@ -2,7 +2,7 @@
 """复刻 tools/打包免安装包.ps1 全流程，用 Python 执行以避开 PS5.1 UTF-8 BOM 坑。"""
 import os, sys, re, shutil, hashlib, zipfile, subprocess, time
 
-ROOT = r'F:\Harness\projects\IPTV外壳模板'
+ROOT = r'F:\AgentWorkspace\projects\IPTV外壳模板'
 PKG = os.path.join(ROOT, 'builds', 'exe', 'IPTV-Shell')
 INT = os.path.join(PKG, '_internal')
 PY = sys.executable
@@ -166,7 +166,7 @@ wsha_pkg = sha(os.path.join(INT, 'web', 'index.html'))
 assert wsha_src == wsha_pkg, '包内 web/index.html 与源码哈希不一致'
 log('包内断言全通过; web SHA256 =', wsha_src)
 
-# 4. 删维护脚本（不进对外包）——打包.py 自身含 F:\Harness 本机路径，也必须在隐私闸门扫描前删掉
+# 4. 删维护脚本（不进对外包）——打包.py 自身含 F:\AgentWorkspace 本机路径，也必须在隐私闸门扫描前删掉
 for f in ['发版前快检.py', '打包免安装包.ps1', '打包.py']:
     p = os.path.join(INT, 'tools', f)
     if os.path.exists(p):
@@ -178,7 +178,7 @@ assert not os.path.exists(os.path.join(INT, 'providers', 'yunnan_dx.py')), '包�
 # local.json 只用于用户自行关闭或覆盖；真实配置不进包。
 for _f in ('错误上报.local.json', '错误上报.local.example.json'):
     assert not os.path.exists(os.path.join(INT, _f)), '包内出现错误上报配置 %s（红线：凭据/配置不进包）' % _f
-pat = re.compile(r'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\Harness')
+pat = re.compile(r'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\AgentWorkspace')
 hits = []
 for dp, dn, fn in os.walk(PKG):
     for f in fn:
@@ -198,6 +198,17 @@ if hits:
 log('隐私闸门 PASS')
 
 # 6. 压 zip（结构: IPTV-Shell/ + 使用说明.txt + IPTV外壳.cmd，对齐 Compress-Archive）
+# 这两个文件在 builds\exe 里，历史上被清理脚本误删过一次，压包直接崩。这里先自检：
+# 启动器能自动重建，客户端说明必须有人维护，缺了就明确报错，别等到压包时才 FileNotFound。
+_cmd = os.path.join(ROOT, 'builds', 'exe', 'IPTV外壳.cmd')
+if not os.path.exists(_cmd):
+    with open(_cmd, 'w', encoding='utf-8', newline='\r\n') as f:
+        f.write('@echo off\nchcp 65001 >nul\ncd /d "%~dp0IPTV-Shell"\n'
+                'if not exist "IPTV-Shell.exe" (\n  echo 没找到 IPTV-Shell.exe，请确认解压完整后重试。\n'
+                '  pause\n  exit /b 1\n)\nstart "" "IPTV-Shell.exe"\n')
+    log('启动器缺失，已重建:', _cmd)
+_doc = os.path.join(ROOT, 'builds', 'exe', '使用说明.txt')
+assert os.path.exists(_doc), r'缺 builds\exe\使用说明.txt（客户端说明），补上再打包'
 zp = os.path.join(ROOT, 'builds', 'exe', 'iptv-shell-Windows.zip')
 if os.path.exists(zp):
     os.remove(zp)

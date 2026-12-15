@@ -34,12 +34,12 @@
 ## 出一份补丁
 
 ```bat
-python F:\Harness\projects\热点新闻\tools\热更原型.py pack ^
+python F:\AgentWorkspace\projects\热点新闻\tools\热更原型.py pack ^
   --app shell --seq 3 ^
   --src  <改了文件的暂存目录> ^
   --files server.py ^
-  --out  F:\Harness\projects\IPTV外壳模板\patches ^
-  --min-launcher 1.1.14 --key F:\Harness\secrets\raw\iptvshell-ed25519.key
+  --out  F:\AgentWorkspace\projects\IPTV外壳模板\patches ^
+  --min-launcher 1.1.14 --key F:\AgentWorkspace\secrets\raw\iptvshell-ed25519.key
 ```
 
 三件套（`patch.json` / `patch.sig` / `shell-patch-<seq>.zip`）**原样复制**到 `docs/patches/`，不要重新 pack（时间戳变了签名就变）。

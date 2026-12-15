@@ -25,7 +25,7 @@ if (-not $py) {
                    "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
                    "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
                    'C:\Python313\python.exe', 'C:\Python312\python.exe',
-                   'F:\Harness\toolchain\python\envs\default\Scripts\python.exe')) {
+                   'F:\AgentWorkspace\toolchain\python\envs\default\Scripts\python.exe')) {
     if (Test-Path -LiteralPath $p) { $py = $p; $pre = @(); break }
   }
 }

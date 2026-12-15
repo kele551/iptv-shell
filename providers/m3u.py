@@ -11,14 +11,17 @@ config.json 里填：
   http://.../index.m3u8
 没有 tvg-id 就用频道名当 id，没有 group-title 归到「未分组」。
 """
+import base64
 import os
 import re
 import sys
+import urllib.parse
+import urllib.request
 
 NAME = 'm3u 清单'
 DESC = '直接吃现成的 m3u/xmltv 文件，任何线路都能接'
 CAPS = {'live': True, 'vod': True, 'search': True, 'poster': False,
-        'episodes': False, 'variant': False, 'seg': False}
+        'episodes': False, 'variant': True, 'seg': True}
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -90,21 +93,27 @@ def _parse():
                 g = re.search(r'group-title="([^"]*)"', attrs)
                 i = re.search(r'tvg-id="([^"]*)"', attrs)
                 n = re.search(r'tvg-name="([^"]*)"', attrs)
+                lg = re.search(r'tvg-logo="([^"]*)"', attrs)
                 name = (n.group(1) if n else '').strip() or title.strip()
                 cur = {'code': (i.group(1) if i else '').strip() or name,
                        'name': name, 'group': (g.group(1) if g else '').strip() or '未分组',
-                       'num': ''}
+                       'num': '', 'logo': (lg.group(1) if lg else '').strip()}
             elif line.startswith('#'):
                 continue
             elif cur is not None:
                 cur['url'] = line
                 rows.append(cur)
                 cur = None
-    seen, out = set(), []
+    # 相同 tvg-id 不再丢后面的地址：第一条是主源，其余按清单顺序作备用源。
+    # 分组只认完全相同的原始频道码，不做模糊台名合并，避免错并不同频道。
+    index, out = {}, []
     for r in rows:
-        if r['code'] in seen:
+        code = r['code']
+        if code in index:
+            out[index[code]]['sources'].append(r['url'])
             continue
-        seen.add(r['code'])
+        r['sources'] = [r['url']]
+        index[code] = len(out)
         out.append(r)
     return out
 
@@ -154,10 +163,24 @@ def epg():
 
 
 def live_playlist(code, host):
-    for r in channels():
-        if r['code'] == code:
-            return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (r['name'], r['url'])
-    raise KeyError(code)
+    """单台清单。
+
+    公网源要经外壳取（2026-12-15）：m3u8 台一律给「分片清单」，段地址写成
+    http://<host>/seg?u=...，由外壳带 UA、直连去取；否则播放器自己拉会 404/被代理拦，
+    表现就是“台在、点开黑屏”。非 HLS 台仍然给原始地址，播放器直连照旧。
+    """
+    row = next((r for r in channels() if r['code'] == code), None)
+    if not row:
+        raise KeyError(code)
+    if '.m3u8' in (row['url'] or '').lower():
+        try:
+            body = live_variant(code, 0, host)
+            if host:
+                body = body.replace('/seg?u=', 'http://%s/seg?u=' % host)
+            return body
+        except Exception:
+            pass
+    return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (row['name'], row['url'])
 
 
 # ---------------------------------------------------------------- 点播（可选）
@@ -267,3 +290,128 @@ def vod_playlist(pid, cid, host):
             return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (r['name'], r['url']), 1
     raise KeyError('%s/%s' % (pid, cid))
 
+
+
+# ---------------------------------------------------------------- 分片代理（2026-12-15）
+# 为什么要代理：公网源里有一批（央视 1~17）只认特定 UA，播放器自己取必 404；
+# 而且挂了代理时播放器走系统代理会被国内源拒。这里让外壳代取：清单换成分片地址，
+# 分片由 /seg 带 UA、走直连去取（按网络线路已经置了 NO_PROXY）。
+UA = 'AptvPlayer-UA'
+_PL_TTL = 3.0
+_PL_CACHE = {}
+
+
+def _b64(u):
+    return base64.urlsafe_b64encode(u.encode('utf-8')).decode('ascii').rstrip('=')
+
+
+def _unb64(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4)).decode('utf-8', 'ignore')
+
+
+def dec(u):
+    """外壳 /seg?u=<b64> 里那一串换回原始地址；不是 b64 就原样返回。"""
+    if isinstance(u, str) and u and not u.lower().startswith('http'):
+        try:
+            return _unb64(u)
+        except Exception:
+            return u
+    return u
+
+
+def _direct_open(url, timeout=12, rng=None):
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    h = {'User-Agent': UA, 'Accept': '*/*'}
+    if rng:
+        h['Range'] = rng
+    return op.open(urllib.request.Request(url, headers=h), timeout=timeout)
+
+
+def _is_hls(url, body):
+    return body.lstrip()[:7] == '#EXTM3U' or '.m3u8' in (url or '').lower()
+
+
+def live_variant(code, idx, host):
+    """分片清单：上游 m3u8 的每一片改写成 /seg?u=<b64>，交给外壳带 UA 直连取。"""
+    row = next((r for r in channels() if r['code'] == code), None)
+    if not row:
+        raise KeyError(code)
+    url = row['url']
+    try:
+        with _direct_open(url, timeout=12) as r:
+            body = r.read().decode('utf-8', 'ignore')
+    except Exception:
+        body = ''
+    if not _is_hls(url, body):
+        # 不是 HLS（直接一条 TS/FLV 流）：交给播放器照老样子直连，别硬包成 m3u8
+        return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (row['name'], url)
+    # 主清单（#EXT-X-STREAM-INF）要先下钻到变体清单，再改分片；
+    # 否则播放器会把「子清单地址」当分片来取，取回来是清单，直接黑屏。
+    base = url
+    if '#EXT-X-STREAM-INF' in body:
+        sub = ''
+        seen = False
+        for line in body.splitlines():
+            s = line.strip()
+            if s.startswith('#EXT-X-STREAM-INF'):
+                seen = True
+                continue
+            if seen and s and not s.startswith('#'):
+                sub = urllib.parse.urljoin(url, s)
+                break
+        if sub:
+            try:
+                with _direct_open(sub, timeout=12) as r:
+                    body = r.read().decode('utf-8', 'ignore')
+                base = sub
+            except Exception:
+                pass
+    out = []
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith('#'):
+            out.append(s)
+            continue
+        out.append('/seg?u=' + _b64(urllib.parse.urljoin(base, s)))
+    if not out or not out[0].startswith('#EXTM3U'):
+        out.insert(0, '#EXTM3U')
+    return '\n'.join(out) + '\n'
+
+
+def seg_stream(u, rng=None):
+    """分片流式转发：外壳 /seg 优先用这条，边下边发。
+
+    有些公开源不认 Range（带 Range 直接 404），所以带 Range 失败就退回整片取，
+    别让「播放器要 Range」把整台卡死。
+    """
+    url = dec(u)
+    try:
+        r = _direct_open(url, timeout=30, rng=rng)
+    except Exception:
+        if not rng:
+            raise
+        r = _direct_open(url, timeout=30, rng=None)
+    hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t',
+          'Content-Length': r.headers.get('Content-Length'),
+          'Content-Range': r.headers.get('Content-Range')}
+    return r.status, hd, r
+
+
+def seg(u, rng=None):
+    """取一片：带 UA 直连取回，Range 原样转给上游。"""
+    url = dec(u)
+    with _direct_open(url, timeout=30, rng=rng) as r:
+        body = r.read()
+        return r.status, body, r.headers
+
+
+class _Svc:
+    """给外壳「边下边发 / 分片取流」用的最小接口。"""
+    UA = UA
+    dec = staticmethod(dec)
+
+
+def _svc():
+    return _Svc

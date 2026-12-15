@@ -110,7 +110,7 @@ def walk_lists(roots):
 def drive_roots(budget=18.0):
     """盘符浅扫：只认名字里带 iptv / 直播 的目录，最多下探 3 层，带时间预算。
 
-    不扫这一步，用户把线路项目放在 F:\\Harness\\projects 这类地方时，
+    不扫这一步，用户把线路项目放在 F:\\AgentWorkspace\\projects 这类地方时，
     探路就只会看桌面和文档，等于「明明有源却报没有」。
     """
     if os.name != 'nt':

@@ -312,6 +312,15 @@ class Provider(object):
     def __init__(self, name):
         self.name = name
         path = os.path.join(BASE, 'providers', name + '.py')
+        # 打包后的外壳允许适配器随签名热更一起更新；源码态始终读项目自己的适配器。
+        if getattr(sys, 'frozen', False):
+            _pd = (os.environ.get('IPTV_PATCH_DIR') or '').strip()
+            if not _pd:
+                _pd = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
+                                   'IPTV外壳', 'patch')
+            _patched = os.path.join(_pd, 'providers', name + '.py')
+            if os.path.isfile(_patched):
+                path = _patched
         if not os.path.isfile(path):
             raise SystemExit('找不到线路适配器：%s（看 providers/ 目录）' % path)
         spec = importlib.util.spec_from_file_location('provider_' + name, path)
@@ -344,7 +353,17 @@ class Provider(object):
     def epg(self):
         return dict(self.mod.epg())
 
-    def live_playlist(self, code, host):
+    def live_playlist(self, code, host, src=0):
+        # src=0 完全走老路径；src>0 只用于恢复看门狗选择清单里的备用地址。
+        if int(src or 0) > 0:
+            for c in ensure_channels():
+                if c.get('code') != code:
+                    continue
+                sources = c.get('sources') or ([c.get('url')] if c.get('url') else [])
+                if int(src) < len(sources):
+                    return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (
+                        c.get('name') or code, sources[int(src)])
+            raise KeyError('%s source %s' % (code, src))
         fn = getattr(self.mod, 'live_playlist', None)
         if fn is None:
             # 没写就用频道自带地址，单条清单直接交出去
@@ -444,6 +463,7 @@ def _channels_now():
             'group': c.get('group') or '未分组',
             'num': c.get('num') or '',
             'url': c.get('url') or '',
+            'sources': [str(u) for u in (c.get('sources') or []) if u],
             'logo': str(c.get('logo') or ''),
         })
     rows = [r for r in rows if r['code']]
@@ -1770,6 +1790,287 @@ def _watch_quality(pid, title, kind):
     threading.Thread(target=run, daemon=True).start()
 
 
+# ── 播放中恢复看门狗 + M3U 多源主备 ─────────────────────────────────
+# 只负责 mpv 系进程内播放：VLC / PotPlayer / 系统播放器没有等价 IPC，保持原路径。
+# 所有动作都带 gen（换台代数）：旧台的故障线程绝不能把用户已经选的新台切走。
+_RECOVERY_LOCK = threading.RLock()
+_RECOVERY_POLL = 2.0
+_RECOVERY_STALL_SECS = 10.0
+_RECOVERY_START_SECS = 15.0
+_RECOVERY_STARVE_SECS = 5.0
+_RECOVERY_BACKOFF = (1.0, 2.0, 5.0)
+_RECOVERY = {
+    'gen': 0, 'active': False, 'code': '', 'title': '', 'kind': '',
+    'base_url': '', 'sources': [], 'src': 0, 'attempted': set(),
+    'busy': False, 'state': 'idle', 'message': '', 'reason': '',
+    'retry': 0, 'recoveries': 0, 'updated': 0.0,
+}
+
+
+def _recovery_new_state():
+    return {'armed': False, 'last_pos': None, 'last_cache_end': None,
+            'last_fw_bytes': None, 'last_activity': 0.0, 'starved_since': None}
+
+
+def _recovery_num(v):
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _recovery_eval(st, sample, now):
+    """判一次播放健康。返回 '' / ended / buffer / stalled；只改传入的采样状态。
+
+    暂停永远不算坏；缓存仍在增长也算活着。首帧未确认前只看进度，不判死。
+    """
+    if sample.get('pause'):
+        st['last_activity'] = now
+        st['starved_since'] = None
+        return ''
+    pos = _recovery_num(sample.get('time-pos'))
+    cache = sample.get('demuxer-cache-state')
+    cache = cache if isinstance(cache, dict) else {}
+    cache_start = _recovery_num(cache.get('cache-start'))
+    cache_end = _recovery_num(cache.get('cache-end'))
+    reader_pts = _recovery_num(cache.get('reader-pts'))
+    fw_bytes = _recovery_num(cache.get('fw-bytes'))
+    cache_duration = _recovery_num(cache.get('cache-duration'))
+    if cache_duration is None and cache_start is not None and cache_end is not None:
+        cache_duration = max(0.0, cache_end - cache_start)
+
+    pos_advanced = pos is not None and (
+        st['last_pos'] is None or pos > float(st['last_pos']) + 0.25)
+    cache_end_advanced = cache_end is not None and (
+        st['last_cache_end'] is None or cache_end > float(st['last_cache_end']) + 0.25)
+    fw_advanced = fw_bytes is not None and (
+        st['last_fw_bytes'] is None or fw_bytes > float(st['last_fw_bytes']))
+    reader_advanced = (reader_pts is not None and pos is not None
+                       and reader_pts > pos + 0.5)
+    if pos is not None:
+        st['last_pos'] = pos
+    if cache_end is not None:
+        st['last_cache_end'] = cache_end
+    if fw_bytes is not None:
+        st['last_fw_bytes'] = fw_bytes
+
+    cache_growing = cache_end_advanced or fw_advanced or reader_advanced
+    made_progress = pos_advanced or cache_growing
+    if made_progress:
+        st['armed'] = True
+        st['last_activity'] = now
+        st['starved_since'] = None
+    if not st['armed']:
+        # 主源一开始就连接不上也要能切备用源；给 4K 冷启动留足 15 秒。
+        if not st['last_activity']:
+            st['last_activity'] = now
+        if now - float(st['last_activity']) >= _RECOVERY_START_SECS:
+            return 'stalled'
+        return ''
+    if sample.get('eof-reached'):
+        return 'ended'
+    if sample.get('core-idle') and not made_progress:
+        return 'ended'
+
+    buffering_state = _recovery_num(sample.get('cache-buffering-state'))
+    buffering = bool(sample.get('paused-for-cache')) or (
+        buffering_state is not None and buffering_state < 100.0)
+    cache_has_data = cache_duration is not None and cache_duration > 1.5
+    if buffering and not cache_growing and not cache_has_data:
+        if st['starved_since'] is None:
+            st['starved_since'] = now
+        elif now - float(st['starved_since']) >= _RECOVERY_STARVE_SECS:
+            return 'buffer'
+    else:
+        st['starved_since'] = None
+    if now - float(st['last_activity'] or 0.0) >= _RECOVERY_STALL_SECS:
+        return 'stalled'
+    return ''
+
+
+def _recovery_source_url(url, src):
+    """只改本地播放地址的 src 参数；src=0 时保持默认主源，不带多余参数。"""
+    parts = urllib.parse.urlsplit(url or '')
+    qs = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    qs.pop('src', None)
+    if int(src or 0) > 0:
+        qs['src'] = [str(int(src))]
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                    urllib.parse.urlencode(qs, doseq=True), parts.fragment))
+
+
+def _recovery_prepare(url, title, kind):
+    """每次用户选台都推进 gen，并快照这个台的备用源数量。"""
+    code = _code_of(url) if kind == 'mpv' else ''
+    sources = []
+    if code:
+        try:
+            row = next((r for r in ensure_channels() if r.get('code') == code), None) or {}
+            raw = row.get('sources') or ([row.get('url')] if row.get('url') else [])
+            sources = [str(u) for u in raw if u]
+        except Exception:
+            sources = []
+    try:
+        src = int((urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('src') or ['0'])[0])
+    except Exception:
+        src = 0
+    src = src if 0 <= src < max(1, len(sources)) else 0
+    with _RECOVERY_LOCK:
+        _RECOVERY['gen'] = int(_RECOVERY['gen']) + 1
+        _RECOVERY.update({
+            'active': bool(code), 'code': code, 'title': title or '', 'kind': kind,
+            'base_url': _recovery_source_url(url, 0), 'sources': sources, 'src': src,
+            'attempted': {src}, 'busy': False, 'state': 'idle', 'message': '',
+            'reason': '', 'retry': 0, 'recoveries': 0, 'updated': time.time(),
+        })
+        return int(_RECOVERY['gen'])
+
+
+def _recovery_current(gen):
+    with _RECOVERY_LOCK:
+        return int(gen or 0) == int(_RECOVERY['gen'])
+
+
+def _recovery_started(gen):
+    with _RECOVERY_LOCK:
+        if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
+            return
+        _RECOVERY.update(state='connecting', message='正在起播', updated=time.time())
+    threading.Thread(target=_watch_recovery, args=(gen,), daemon=True,
+                     name='stream-recovery').start()
+
+
+def _recovery_mark_progress(gen):
+    with _RECOVERY_LOCK:
+        if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
+            return
+        _RECOVERY.update(state='playing', message='', reason='', retry=0,
+                         attempted={int(_RECOVERY['src'])}, updated=time.time())
+
+
+def _recovery_snapshot():
+    with _RECOVERY_LOCK:
+        return {
+            'active': bool(_RECOVERY['active']), 'code': _RECOVERY['code'],
+            'title': _RECOVERY['title'], 'state': _RECOVERY['state'],
+            'message': _RECOVERY['message'], 'reason': _RECOVERY['reason'],
+            'source': int(_RECOVERY['src']) + 1,
+            'sources': max(1, len(_RECOVERY['sources'])),
+            'retry': int(_RECOVERY['retry']), 'max_retries': len(_RECOVERY_BACKOFF),
+            'recoveries': int(_RECOVERY['recoveries']), 'busy': bool(_RECOVERY['busy']),
+            'updated': float(_RECOVERY['updated'] or 0.0),
+        }
+
+
+def _recovery_run(gen, reason):
+    """故障恢复：备用源各试一次；都试过后对当前源做 1/2/5 秒退避重试。
+
+    mpv_play 返回成功只代表播放器接受了地址；是否真恢复由看门狗看到进度后确认。
+    """
+    with _RECOVERY_LOCK:
+        if (int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']
+                or _RECOVERY['busy']):
+            return False
+        _RECOVERY['busy'] = True
+        _RECOVERY['state'] = 'recovering'
+        _RECOVERY['reason'] = reason
+        _RECOVERY['recoveries'] = int(_RECOVERY['recoveries']) + 1
+        _RECOVERY['updated'] = time.time()
+        title = _RECOVERY['title']
+        base_url = _RECOVERY['base_url']
+        total = max(1, len(_RECOVERY['sources']))
+    log('播放恢复：%s，原因=%s' % (title, reason))
+
+    # 备用源按清单顺序，每轮每个地址只试一次。
+    while True:
+        with _RECOVERY_LOCK:
+            if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
+                return False
+            candidates = [i for i in range(total) if i not in _RECOVERY['attempted']]
+            if not candidates:
+                break
+            src = candidates[0]
+            _RECOVERY['attempted'].add(src)
+            _RECOVERY['message'] = '正在切换备用源 %d/%d：%s' % (src + 1, total, title)
+            _RECOVERY['updated'] = time.time()
+        ok, err = mpv_play(_recovery_source_url(base_url, src), title, recovery=gen)
+        if ok and _recovery_current(gen):
+            with _RECOVERY_LOCK:
+                if int(gen) != int(_RECOVERY['gen']):
+                    return False
+                _RECOVERY.update(src=src, busy=False, state='connecting',
+                                 message='等待备用源出画面', retry=0, updated=time.time())
+            return True
+        log('备用源 %d/%d 未能交给播放器：%s' % (src + 1, total, err or '未知原因'))
+
+    # 没有备用源，或备用源都未能加载：只对当前源做有限次退避重试。
+    while True:
+        with _RECOVERY_LOCK:
+            if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
+                return False
+            if int(_RECOVERY['retry']) >= len(_RECOVERY_BACKOFF):
+                _RECOVERY.update(busy=False, state='failed',
+                                 message='自动恢复未成功：%s' % title, updated=time.time())
+                _rlog_log('播放恢复失败', 级别='WARN', 台名=title, 原因=reason)
+                return False
+            idx = int(_RECOVERY['retry'])
+            _RECOVERY['retry'] = idx + 1
+            src = int(_RECOVERY['src'])
+            _RECOVERY['message'] = '正在恢复 %d/%d：%s' % (
+                idx + 1, len(_RECOVERY_BACKOFF), title)
+            _RECOVERY['updated'] = time.time()
+        time.sleep(_RECOVERY_BACKOFF[idx])
+        if not _recovery_current(gen):
+            return False
+        ok, err = mpv_play(_recovery_source_url(base_url, src), title, recovery=gen)
+        if ok and _recovery_current(gen):
+            with _RECOVERY_LOCK:
+                if int(gen) != int(_RECOVERY['gen']):
+                    return False
+                _RECOVERY.update(busy=False, state='connecting',
+                                 message='等待画面恢复', updated=time.time())
+            return True
+        log('同源恢复第 %d 次未成功：%s' % (idx + 1, err or '未知原因'))
+
+
+def _watch_recovery(gen):
+    """每 2 秒读一次真实播放状态；旧 gen、非 mpv、用户暂停都不动作。"""
+    time.sleep(4.0)
+    st = _recovery_new_state()
+    ipc_misses = 0
+    props = ('time-pos', 'pause', 'paused-for-cache', 'cache-buffering-state',
+             'demuxer-cache-state', 'eof-reached', 'core-idle')
+    while _recovery_current(gen):
+        with _RECOVERY_LOCK:
+            skip = not _RECOVERY['active'] or _RECOVERY['busy']
+        if skip:
+            time.sleep(_RECOVERY_POLL)
+            continue
+        sample = {p: _mpv_get_prop(p, timeout=0.8) for p in props}
+        if all(v is None for v in sample.values()):
+            ipc_misses += 1
+            if ipc_misses >= 3:
+                return                 # 播放器被用户关掉 / IPC 消失，不擅自重开窗口
+            time.sleep(_RECOVERY_POLL)
+            continue
+        ipc_misses = 0
+        try:
+            if _TS.get('paused'):
+                sample['pause'] = True
+        except Exception:
+            pass
+        was_armed = bool(st['armed'])
+        reason = _recovery_eval(st, sample, time.monotonic())
+        if not was_armed and st['armed']:
+            _recovery_mark_progress(gen)
+        if reason:
+            recovered = _recovery_run(gen, reason)
+            st = _recovery_new_state()
+            if not recovered and _recovery_snapshot().get('state') == 'failed':
+                return                 # 全部源和重试都失败，等用户下次选台，不重复报错
+        time.sleep(_RECOVERY_POLL)
+
+
 def _title_playlist(url, title):
     """非 mpv 的播放器（Yaoplayer / VLC / PotPlayer…）不给 mpv 那套参数，
     改成写一个小 m3u 清单喂给它：窗口标题直接就是台名，不再是频道编号。
@@ -2379,7 +2680,7 @@ _WARM_PAR = max(1, int(CFG.get('buffer_parallel') or 4))
 def _warm_segments(body, n=None):
     """清单发出去后，把后面几片**并发**预取进缓存（seq=20）。
 
-    实测（2026-12-03，云南电信 116.52.233.90:30080）：
+    实测（2026-12-03，运营商家宽）：
       · 单连接 1.37~1.62 MB/s（≈12 Mbps），CCTV-1 高清一片 4.3 MB 要 2.6~3.2 秒；
       · 4 路并发 5.09 MB/s（≈40 Mbps）。
     也就是说单连接只够刚好喂 7 Mbps 的高清、一点余量都没有（这就是「普通台也卡」），
@@ -2991,17 +3292,22 @@ def _play_async(u, t, t0):
     _watch_play(pid, t, u, t0)
 
 
-def mpv_play(url, title=''):
+def mpv_play(url, title='', recovery=False):
     exe = player_path()
     if not exe:
         return False, ('没找到本机播放器：装一个 mpv 或 VLC（推荐 VLC，官网直装），'
                        '或把任意播放器 exe 的完整路径填进 config.json 的 mpv 列表')
     kind = _player_kind(exe)
     if kind == 'system':
+        _recovery_prepare(url, title, kind)
         return _play_with_system(url, title)
     # 4K 降负只对 mpv 系（含 Yaoplayer 套壳）生效：VLC / PotPlayer 不认这些参数，绝不带。
     lowcost = bool(kind == 'mpv' and _is_4k_title(title))
+    gen = int(recovery or 0) or _recovery_prepare(url, title, kind)
     with _mpv_lock:
+        # 快速连点 / 自动恢复同时发生时，只有最后一次选台有权动播放器。
+        if not _recovery_current(gen):
+            return False, '这次播放已被更新的选台取消'
         try:
             # 不管哪种播放器，都只留一个窗口：能复用的复用，不能复用的先关自己那个
             src = _title_playlist(url, title) if title else url
@@ -3173,6 +3479,8 @@ def mpv_play(url, title=''):
             if kind != 'mpv':
                 with _QLOCK:
                     _QUALITY.update(last=None, samples=0, title='', kind=kind, gen=int(_QUALITY.get('gen') or 0) + 1)
+            elif not recovery:
+                _recovery_started(gen)
             return True, ''
         except Exception as e:
             return False, str(e)
@@ -4062,6 +4370,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'channels': out})
                 return
 
+            if path == '/api/recovery/status':
+                self._json(_recovery_snapshot())
+                return
+
             if path == '/api/rec/start':
                 code = _norm_code(urllib.parse.unquote((q.get('code') or [''])[0]))
                 nm = urllib.parse.unquote((q.get('name') or [''])[0])
@@ -4241,7 +4553,8 @@ class Handler(BaseHTTPRequestHandler):
 
             m = re.match(r'^/ch/([A-Za-z0-9_\-]+)\.m3u8$', path)
             if m:
-                body = PROV.live_playlist(m.group(1), host)
+                src = int((q.get('src') or ['0'])[0] or 0)
+                body = PROV.live_playlist(m.group(1), host, src=src)
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 

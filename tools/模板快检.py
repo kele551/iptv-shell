@@ -164,10 +164,12 @@ def free_port(start=8906):
     return start
 
 
-def get(url, timeout=10):
+def get(url, timeout=10, headers=None, limit=None):
+    """limit：只读前 N 字节（验分片用，公网源整片 5~6MB 别等它下完）"""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.status, r.read(), r.headers.get('Content-Type', '')
+        req = urllib.request.Request(url, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, (r.read() if limit is None else r.read(limit)), r.headers.get('Content-Type', '')
     except urllib.error.HTTPError as e:
         return e.code, e.read() or b'', e.headers.get('Content-Type', '')
     except Exception as e:
@@ -445,7 +447,10 @@ def main():
         say(status.get('error') is None, '没有报错', str(status.get('error')))
 
         st, body, ct = get(base + '/')
-        say(st == 200 and '我的' in body.decode('utf-8', 'ignore')[:4000], '网页能打开',
+        # 判据（2026-12-15 更新）：页面 200 + 标题/台名占位符已被服务端替换掉。
+        # 原来找「我的」二字，那是老版首页的文案；改版后首页没有这两个字，判据就成了误杀。
+        _pg = body.decode('utf-8', 'ignore')
+        say(st == 200 and '<title>' in _pg and '__TITLE__' not in _pg[:4000], '网页能打开',
             '%d 字节' % len(body))
 
         st, body, _ = get(base + '/api/live.json')
@@ -693,32 +698,48 @@ def main():
         # 演示线路（mock）没有真实流，跳过这一段，免得白等
         groups = live.get('groups') or []
         if groups and groups[0].get('items') and prov != 'mock':
-            code = groups[0]['items'][0]['code']
-            name = groups[0]['items'][0].get('name', code)
+            items3 = groups[0]['items'][:3]
+            code = items3[0]['code']
+            name = items3[0].get('name', code)
             st, body, _ = get(base + '/ch/%s.m3u8' % code, timeout=20)
             head = body.decode('utf-8', 'ignore')
             urls = [x.strip() for x in head.splitlines() if x.strip().startswith('http')]
             say(st == 200 and bool(urls), '单频道清单', '%s HTTP %d' % (name, st))
-            if urls:
-                # 有些线路是「清单里套清单」：一路往下走，最多三层，最后拿到真正的分片
-                st2, vbody, _ = get(urls[0], timeout=20)
-                vtxt = vbody.decode('utf-8', 'ignore')
+
+            # 分片：头三台里有一台能取到片就算这条线路通。
+            # 公网源常有个别台抽风/限速（同一片别人 0.2 秒、它 70 秒），
+            # 只盯第一台会把「能看」误判成「不能看」，用户升级就白等。
+            ok_seg, st3, sbody, hops, code_ok = False, 0, b'', 0, code
+            for it in items3:
+                c = it['code']
+                stx, bodyx, _ = get(base + '/ch/%s.m3u8' % c, timeout=20)
+                ux = [x.strip() for x in bodyx.decode('utf-8', 'ignore').splitlines()
+                      if x.strip().startswith('http')]
+                if not ux:
+                    continue
+                st2, vbody, _ = get(ux[0], timeout=20, headers={'Range': 'bytes=0-262143'},
+                                    limit=262144)
                 hops, st3, sbody = 0, st2, vbody
-                seg_url = urls[0]
+                seg_url = ux[0]
                 while hops < 3 and '#EXTM3U' in sbody.decode('utf-8', 'ignore')[:200]:
                     inner = [x.strip() for x in sbody.decode('utf-8', 'ignore').splitlines()
                              if x.strip().startswith('http')]
                     if not inner:
                         break
                     seg_url = inner[0]
-                    st3, sbody, _ = get(seg_url, timeout=30)
+                    # 只要头 256KB 就够证明「片能取回来」：一片常常 5~6MB，
+                    # 公网源单连接限速时整片要 40 秒，按整片拉会把正常源误判成 FAIL。
+                    st3, sbody, _ = get(seg_url, timeout=30, headers={'Range': 'bytes=0-262143'},
+                                        limit=262144)
                     hops += 1
-                # 2026-11-29：分片并行取片后正常返回 206（Range 响应），不再是单一 200；
-                # 200（整片）/206（并发拼片）都算拉到，字节数门槛不变，检查强度不降。
-                if st3 in (200, 206) and len(sbody) > 2000:
-                    say(True, '分片能拉到', 'HTTP %d / %d 字节 / %d 层' % (st3, len(sbody), hops))
-                else:
-                    say(False, '分片能拉到', 'HTTP %d / %d 字节' % (st3, len(sbody)))
+                if st3 in (200, 206) and len(sbody) > 2000:   # 200 整片 / 206 分片都算拉到
+                    ok_seg, code_ok = True, c
+                    break
+            if ok_seg:
+                code = code_ok
+                say(True, '分片能拉到', 'HTTP %d / %d 字节 / %d 层' % (st3, len(sbody), hops))
+            else:
+                say(False, '分片能拉到', 'HTTP %d / %d 字节' % (st3, len(sbody)))
                 mpv = find_mpv()
                 if mpv:
                     cmd = [mpv, '--no-audio', '--vo=null', '--frames=6', '--no-terminal',
@@ -827,25 +848,44 @@ def main():
                 if wins:
                     say(True, '点播放真起播放器',
                         '窗口 %d 个 / 标题：%s' % (len(wins), '、'.join(wins)))
-                    # 真解码证据（只有带窗口播放器时）：无窗口 mpv 的 --vo=null 自检跑不了，
-                    # 就看他播放这几秒里是否真的在吃 CPU —— 解码高清必然吃，
-                    # 只起了个空壳窗口是不涨的。检查强度不降：原来要求「真解出帧」，
-                    # 现在要求「真在解码」，只是换了可执行的判据。
+                    # 真解码证据（只有带窗口播放器时）：无窗口 mpv 的 --vo=null 自检跑不了。
+                    # 2026-12-03：hwdec=auto-copy（GPU 硬解）下 4 秒 CPU 可能只涨零点零几秒，
+                    # 缓冲 15 秒（--cache-secs）后读流增量也小，原「CPU≥0.25 或 读流≥1MB」
+                    # 会把正常播放误杀成 FAIL（实测 CCTV-1 真在播：CPU +0.00s / 读流 +0.4MB，
+                    # 但 time-pos 3 秒走了 2.5 秒）。改判据：mpv 系播放器优先读管道里的
+                    # time-pos，隔 3 秒走了 1 秒以上 = 真在解码播放；非 mpv 系（没管道）
+                    # 才退回 CPU/读流判据。
                     if not find_mpv():
-                        c0, r0 = _player_cpu(tag)
-                        time.sleep(4)
-                        c1, r1 = _player_cpu(tag)
-                        if c0 is None or c1 is None:
-                            say(False, '本机播放器真解码',
-                                '播放器进程读不到 CPU/读流数据，无法证明真的在解码')
-                        else:
-                            dcpu, dio = c1 - c0, max(0, r1 - r0)
+                        tp0 = _mpv_prop(tag, 'time-pos')
+                        time.sleep(3)
+                        tp1 = _mpv_prop(tag, 'time-pos')
+                        played = None
+                        try:
+                            if tp0 is not None and tp1 is not None:
+                                played = float(tp1) - float(tp0)
+                        except Exception:
+                            played = None
+                        if played is not None and played >= 1.0:
                             cmd = _player_cmdlines(tag) or ''
                             exe_name = os.path.basename(
                                 cmd.split('"')[1]) if '"' in cmd else '播放器'
-                            say(dcpu >= 0.25 or dio >= 1000000, '本机播放器真解码',
-                                '播放 4 秒 CPU +%.2fs / 读流 +%.1fMB（%s）'
-                                % (dcpu, dio / 1048576.0, exe_name))
+                            say(True, '本机播放器真解码',
+                                'time-pos 3 秒走了 %.1f 秒，画面在真走（%s）' % (played, exe_name))
+                        else:
+                            c0, r0 = _player_cpu(tag)
+                            time.sleep(4)
+                            c1, r1 = _player_cpu(tag)
+                            if c0 is None or c1 is None:
+                                say(False, '本机播放器真解码',
+                                    '播放器进程读不到 CPU/读流数据，无法证明真的在解码')
+                            else:
+                                dcpu, dio = c1 - c0, max(0, r1 - r0)
+                                cmd = _player_cmdlines(tag) or ''
+                                exe_name = os.path.basename(
+                                    cmd.split('"')[1]) if '"' in cmd else '播放器'
+                                say(dcpu >= 0.25 or dio >= 1000000, '本机播放器真解码',
+                                    '播放 4 秒 CPU +%.2fs / 读流 +%.1fMB（%s）'
+                                    % (dcpu, dio / 1048576.0, exe_name))
                 else:
                     say(False, '点播放只起进程没窗口',
                         '进程 %d 个但一个窗口都没有，用户会以为点了没反应' % len(new))

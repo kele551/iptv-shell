@@ -34,12 +34,12 @@
 ## 出一份补丁
 
 ```bat
-python F:\Harness\projects\热点新闻\tools\热更原型.py pack ^
+python F:\AgentWorkspace\projects\热点新闻\tools\热更原型.py pack ^
   --app shell --seq 3 ^
   --src  <改了文件的暂存目录> ^
   --files server.py ^
-  --out  F:\Harness\projects\IPTV外壳模板\patches ^
-  --min-launcher 1.1.14 --key F:\Harness\secrets\raw\iptvshell-ed25519.key
+  --out  F:\AgentWorkspace\projects\IPTV外壳模板\patches ^
+  --min-launcher 1.1.14 --key F:\AgentWorkspace\secrets\raw\iptvshell-ed25519.key
 ```
 
 三件套（`patch.json` / `patch.sig` / `shell-patch-<seq>.zip`）**原样复制**到 `docs/patches/`，不要重新 pack（时间戳变了签名就变）。
@@ -79,3 +79,5 @@ python F:\Harness\projects\热点新闻\tools\热更原型.py pack ^
 **seq=23（2026-12-03 15:23）**：录制存到系统「视频」文件夹（默认 `视频\IPTV录制`，读注册表 `My Video`，用户把视频夹挪到 F 盘也跟着走；`config.json` 写 `rec_dir` 可改），开始录制时提示里带出目录；**界面重排**——顶栏压到 56px、标题/状态/工具/页签一级一层，五个文字按钮改真按钮并强制单行（之前窗口一窄每个中文字竖排成一列），窄窗口整条降到第二行；左栏选中态改成实心块，频道列表从「一张张卡片」改成分隔线行（一屏多看 2～3 台，偶数行不再跳），进度条压到 2px。含 server.py + web/index.html。下一版 seq=24。
 
 **seq=24（2026-12-03 16:0x）**：修「北京卫视4K 全屏黑斑」。真机截图定位：同一台 4K 频道窗口化画面干净、一进全屏就整片黑块，换 Vulkan 呈现后全屏干净 —— 是 Intel 核显 + D3D11 全屏合成（MPO/flip）的毛病，跟解码无关。所以 4K 窗口改走 `--gpu-api=vulkan`，解码同时改 `d3d11va-copy`（零拷贝在 10bit 上也会出黑块；实测两种硬解丢帧数一样，不掉流畅度）。机器不支持 Vulkan 时自动去掉该参数重开一次，不会变成播不出来。只含 server.py。下一版 seq=25。
+
+**seq=25（2026-12-03 21:4x）**：**频道台标**（零体积方案）——包内不带一张图，页面按需请求 `/logo?name=<台名>`（清单带 `tvg-logo` 时走 `/logo?u=<直链>`），服务端先查本机缓存（`%LOCALAPPDATA%\IPTV外壳\logos`），未命中再从公开台标库（fanmingming/live 的 tv/ 目录，按台名精确匹配、大小写敏感）多候选取图：剥括注/画质副缀/连字符、大小写兜底；同台并发只飞一次、失败 6 小时负缓存；缓存 30MB 上限 LRU 清理；拉不到回 404，页面露出「首字灰徽章」占位。频道行号旁 26×26 圆角徽章 + 节目单头部小台标；`build_live_json`/`_channels_now` 透传 `logo` 字段；`providers/m3u.py` 解析 `tvg-logo`（repo 源码级，随下次整包发布）。含 server.py + web/index.html。下一版 seq=26。本机已部署自测，未 push。

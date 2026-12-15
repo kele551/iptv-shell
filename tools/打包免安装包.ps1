@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = "Stop"
-$root = "F:\Harness\projects\IPTV外壳模板"
+$root = "F:\AgentWorkspace\projects\IPTV外壳模板"
 # 打包一律用 toolchain\python\versions\3.15.2（只有它装了 PyInstaller，规则 §0 第 33 条）
-$py   = "F:\Harness\toolchain\python\versions\3.15.2\python.exe"
+$py   = "F:\AgentWorkspace\toolchain\python\versions\3.15.2\python.exe"
 Set-Location $root
 
 $args = @(
@@ -74,7 +74,7 @@ $webPkg = (Get-FileHash "$pkg\_internal\web\index.html" -Algorithm SHA256).Hash
 if ($webSrc -ne $webPkg) { throw "包内 web/index.html 与仓库正本哈希不一致，禁止打包" }
 
 # 维护脚本不进对外包：发版前快检.py / 打包免安装包.ps1 只在本机维护时用，
-# 含 F:\Harness 绝对路径，打进用户包既无用处又泄露维护结构。
+# 含 F:\AgentWorkspace 绝对路径，打进用户包既无用处又泄露维护结构。
 # 用户/智能体用的 probe=探路.py、check=模板快检.py，都保留。
 Remove-Item "$pkg\_internal\tools\发版前快检.py" -Force -ErrorAction SilentlyContinue
 Remove-Item "$pkg\_internal\tools\打包免安装包.ps1" -Force -ErrorAction SilentlyContinue
@@ -84,7 +84,7 @@ Remove-Item "$pkg\_internal\tools\打包.py" -Force -ErrorAction SilentlyContinu
 # 探路.py 里的 F:\桌面 / F:\文档 / F:\Download 是「找片源」的默认搜索位置，属功能设计，不在此拦。
 if (Test-Path "$pkg\_internal\providers\yunnan_dx.py") { throw "包内出现本机专属适配器 yunnan_dx.py，禁止打包" }
 $leak = Get-ChildItem "$pkg" -Recurse -File -Include *.py,*.md,*.json,*.html,*.txt |
-  Select-String -Pattern 'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\Harness' -ErrorAction SilentlyContinue
+  Select-String -Pattern 'yunnan_dx|yunnan_svc|曲靖天邑|云南电信|云南IPTV|F:\\AgentWorkspace' -ErrorAction SilentlyContinue
 if ($leak) {
   $leak | ForEach-Object { Write-Host ("隐私命中: " + $_.Path + " :: " + $_.Line.Trim()) }
   throw "包内发现本机路径 / 运营商私密字样，禁止打包"

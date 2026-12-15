@@ -1,12 +1,12 @@
 {
   "app": "shell",
-  "version": "1.1.14",
-  "released": "2026-12-02",
+  "version": "1.1.15",
+  "released": "2026-12-15",
   "release_url": "https://github.com/kele551/iptv-shell/releases/latest",
   "zip": {
     "url": "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip",
-    "size": 10582668,
-    "sha256": "e1c3151f4da6b9f2108ef995b1d7d24a1d07cebf1eafaf960b794c7295e526c7"
+    "size": 10873131,
+    "sha256": "090dea42642c5c7b7d2b8dce530a4c80c41bcd9d1d5c245eae53c385772c6d6c"
   },
-  "notes": "12-02 修订：补丁落用户目录、页面版本徽章、一键升级"
+  "notes": "12-15 通用版：同一套程序按当前网络自动切线路（在家走真线、换网自动用公网清单），标题跟网络显示运营商字样，兜底只在真线 0 台时才用；公网清单做了深度验活+测速并按速度排序，央视频道全部中文化，打开「一键连」后不再变英文、央视不再大把消失"
 }

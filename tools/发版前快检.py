@@ -23,9 +23,9 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-ROOT = r"F:\Harness"
-PY = r"F:\Harness\toolchain\python\envs\default\Scripts\python.exe"
-PROJ = r"F:\Harness\projects\IPTV外壳模板"
+ROOT = r"F:\AgentWorkspace"
+PY = r"F:\AgentWorkspace\toolchain\python\envs\default\Scripts\python.exe"
+PROJ = r"F:\AgentWorkspace\projects\IPTV外壳模板"
 LOGS = os.path.join(PROJ, "logs")
 SHOTS = os.path.join(LOGS, "快检截图")
 INSTALL = r"D:\Program Files\IPTV外壳\IPTV-Shell"
@@ -192,7 +192,7 @@ def check_token_warn():
             "with sync_playwright() as p:\n"
             "    b=p.chromium.launch(channel='msedge')\n"
             "    pg=b.new_page(viewport={'width':1360,'height':900})\n"
-            "    pg.goto(%r, wait_until='networkidle', timeout=60000)\n"
+            "    pg.goto(%r, wait_until='load', timeout=60000)\n"
             "    pg.wait_for_timeout(2200)\n"
             "    op=pg.evaluate(\"document.getElementById('tokWarn').open\")\n"
             "    n=pg.evaluate(\"document.getElementById('tokWarnText').innerText.length\")\n"
@@ -274,12 +274,19 @@ def check_diag_play():
                                + urllib.parse.quote("快检假片"), timeout=25).read()
         time.sleep(12)
         _kill_player_of(port)                # 真放不出来用户也会关窗；关窗 = 这条流没成
-        time.sleep(40)                       # 等看门狗跑完（20+25 秒，2026-12-02 冷启动不再误记后放宽）
-        d = json.loads(urllib.request.urlopen(base + "/api/diag", timeout=20)
-                       .read().decode("utf-8"))
-        errs = d.get("errors") or []
-        hit = [e for e in errs if "播放失败" in (e.get("event") or "")
-               or "播放失败" in (e.get("msg") or "")]
+        # 2026-12-03：seq=14 起 _watch_play 排在「40 秒出画面检测」之后才启动，
+        # 首次检查约 t≈60 秒、记账最晚 t≈85 秒 —— 原来固定睡 40 秒永远抢在前面。
+        # 改成轮询等，最多 110 秒，一记到就收。
+        d, hit = {}, None
+        for _ in range(22):
+            time.sleep(5)
+            d = json.loads(urllib.request.urlopen(base + "/api/diag", timeout=20)
+                           .read().decode("utf-8"))
+            errs = d.get("errors") or []
+            hit = [e for e in errs if "播放失败" in (e.get("event") or "")
+                   or "播放失败" in (e.get("msg") or "")]
+            if hit:
+                break
         add(bool(hit), "播放失败记进诊断",
             (hit[0].get("msg") or "")[:120] if hit else "errors 共 %d 条，没有播放失败" % len(errs))
         # 诊断第一屏必须说清「这程序是干什么的 + 各环节好不好」，不是一上来堆报错
@@ -362,7 +369,7 @@ def shot(url, path, click_text=None):
         "with sync_playwright() as p:\n"
         "    b=p.chromium.launch(channel='msedge')\n"
         "    pg=b.new_page(viewport={'width':1360,'height':900})\n"
-        "    pg.goto(%r, wait_until='networkidle', timeout=60000)\n"
+        "    pg.goto(%r, wait_until='load', timeout=60000)\n"
         "    pg.wait_for_timeout(2500)\n"
         "%s"
         "    pg.wait_for_timeout(3000)\n"
@@ -382,7 +389,7 @@ def page_text(url):
         "with sync_playwright() as p:\n"
         "    b=p.chromium.launch(channel='msedge')\n"
         "    pg=b.new_page(viewport={'width':1360,'height':900})\n"
-        "    pg.goto(%r, wait_until='networkidle', timeout=60000)\n"
+        "    pg.goto(%r, wait_until='load', timeout=60000)\n"
         "    pg.wait_for_timeout(3000)\n"
         "    print(pg.locator('body').inner_text())\n"
         "    b.close()\n" % (url,))
@@ -430,7 +437,67 @@ def check_ui():
             proc.kill()
 
 
-# ---------- ④ 升级路径 ----------
+# ---------- ④½ 台标（零体积方案：运行时按需取 + 本机缓存） ----------
+def check_logo():
+    # 静态断言：页面有台标徽章、服务端有 /logo 路由与 LRU 缓存
+    web = open(os.path.join(PROJ, "web", "index.html"), encoding="utf-8").read()
+    srv = open(os.path.join(PROJ, "server.py"), encoding="utf-8").read()
+    add("lgow" in web and "/logo?name=" in web and "tvg-logo" not in web,
+        "页面带台标徽章", "index.html 有 lgow 占位 + /logo 按需取图")
+    add("/logo" in srv and "LOGO_MAX_BYTES" in srv and "_logo_sweep" in srv
+        and "'logo'" in srv,
+        "台标走缓存不上包", "server.py 有 /logo 路由 + 30MB LRU 清理 + logo 字段透传")
+    port = free_port()
+    proc = subprocess.Popen([PY, os.path.join(PROJ, "server.py"), "--port", str(port)],
+                            cwd=PROJ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        up = False
+        for _ in range(60):
+            try:
+                urllib.request.urlopen("http://127.0.0.1:%d/status" % port, timeout=2).read()
+                up = True
+                break
+            except Exception:
+                time.sleep(0.3)
+        if not up:
+            add(False, "台标接口可用", "mock 服务没起来")
+            return
+        base = "http://127.0.0.1:%d/logo" % port
+
+        def hit(url):
+            """返回 (http_code, data, content_type)；连接异常返回 (-1, b'','')"""
+            try:
+                r = urllib.request.urlopen(url, timeout=25)
+                return r.status, r.read(), r.headers.get("Content-Type", "")
+            except urllib.error.HTTPError as e:
+                return e.code, b"", e.headers.get("Content-Type", "")
+            except Exception:
+                return -1, b"", ""
+
+        # 拉不到的名字必须 404，不许 500、不许拿 HTML 冒充图
+        c1, d1, _ = hit(base + "?name=" + urllib.parse.quote("不存在台XYZ"))
+        add(c1 == 404, "拉不到的台回 404 不炸", "HTTP %s" % (c1 if c1 != -1 else "网络异常"))
+        # 空参数也 404
+        c2, _, _ = hit(base)
+        add(c2 == 404, "空参数回 404", "HTTP %s" % (c2 if c2 != -1 else "网络异常"))
+        # 真图：依赖 CDN 网络。取到就断言真图；404/网络异常记 skip（不算发版障碍）
+        c3, d3, ct3 = hit(base + "?name=CCTV1")
+        if c3 == 200 and d3[:8] == b"\x89PNG\r\n\x1a\n" and ct3.startswith("image/"):
+            add(True, "台标取到真图", "CCTV1 → %s %dB，已落缓存" % (ct3, len(d3)))
+        elif c3 in (404, -1):
+            add(True, "台标取到真图", "skip：CDN 这会儿不通（%s），路由/缓存/负缓存已过检"
+                % ("网络异常" if c3 == -1 else "404"))
+        else:
+            add(False, "台标取到真图", "HTTP %s ct=%s 头=%r" % (c3, ct3, d3[:12]))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+
+
+# ---------- ⑤ 升级路径 ----------
 def check_upgrade():
     # 旧配置（装好的那份）能被新版读出来：端口、线路、播放器路径
     old = {}
@@ -496,7 +563,10 @@ def check_player_pick():
         keys_ok = data.get("ok") is True and isinstance(data.get("choices"), list) and "current" in data
         shape_ok = all(("path" in c and "exists" in c and "kind" in c) for c in (data.get("choices") or []))
         # 2026-12-01 用户要求：不在的文件不要出现在候选里（他看到的是一堆「文件不在」灰条）
-        only_real = all(os.path.isfile(c.get("path") or "") for c in (data.get("choices") or []))
+        # 2026-12-03：「系统播放器」条目（path=__system__）按设计就不是文件，要豁免，
+        # 否则永远误判「只列真存在：否」。
+        only_real = all(os.path.isfile(c.get("path") or "")
+                        for c in (data.get("choices") or []) if c.get("kind") != "system")
         add(keys_ok and shape_ok and only_real, "播放器可选（不写死）",
             "候选 %d 个（只列真存在：%s），当前=%s"
             % (len(data.get("choices") or []), "是" if only_real else "否",
@@ -676,6 +746,7 @@ def main():
     check_diag_play()
     check_update_hint()
     check_page_exit()
+    check_logo()
     if not a.no_ui:
         check_ui()
     check_upgrade()

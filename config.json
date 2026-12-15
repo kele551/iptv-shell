@@ -2,7 +2,7 @@
   "port": 8905,
   "title": "我的IPTV",
   "sub": "本机外壳",
-  "provider": "mock",
+  "provider": "按网络",
   "ttl": {
     "live": 600,
     "epg": 900
@@ -16,6 +16,7 @@
   "cache_dir": "%LOCALAPPDATA%\\IPTV外壳",
   "rec_dir": "",
   "m3u_path": "",
+  "svc_py": "",
   "xmltv_path": "",
   "vod_m3u": ""
 }
