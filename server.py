@@ -312,15 +312,6 @@ class Provider(object):
     def __init__(self, name):
         self.name = name
         path = os.path.join(BASE, 'providers', name + '.py')
-        # 打包后的外壳允许适配器随签名热更一起更新；源码态始终读项目自己的适配器。
-        if getattr(sys, 'frozen', False):
-            _pd = (os.environ.get('IPTV_PATCH_DIR') or '').strip()
-            if not _pd:
-                _pd = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'),
-                                   'IPTV外壳', 'patch')
-            _patched = os.path.join(_pd, 'providers', name + '.py')
-            if os.path.isfile(_patched):
-                path = _patched
         if not os.path.isfile(path):
             raise SystemExit('找不到线路适配器：%s（看 providers/ 目录）' % path)
         spec = importlib.util.spec_from_file_location('provider_' + name, path)
@@ -353,17 +344,7 @@ class Provider(object):
     def epg(self):
         return dict(self.mod.epg())
 
-    def live_playlist(self, code, host, src=0):
-        # src=0 完全走老路径；src>0 只用于恢复看门狗选择清单里的备用地址。
-        if int(src or 0) > 0:
-            for c in ensure_channels():
-                if c.get('code') != code:
-                    continue
-                sources = c.get('sources') or ([c.get('url')] if c.get('url') else [])
-                if int(src) < len(sources):
-                    return '#EXTM3U\n#EXTINF:-1,%s\n%s\n' % (
-                        c.get('name') or code, sources[int(src)])
-            raise KeyError('%s source %s' % (code, src))
+    def live_playlist(self, code, host):
         fn = getattr(self.mod, 'live_playlist', None)
         if fn is None:
             # 没写就用频道自带地址，单条清单直接交出去
@@ -463,7 +444,6 @@ def _channels_now():
             'group': c.get('group') or '未分组',
             'num': c.get('num') or '',
             'url': c.get('url') or '',
-            'sources': [str(u) for u in (c.get('sources') or []) if u],
             'logo': str(c.get('logo') or ''),
         })
     rows = [r for r in rows if r['code']]
@@ -915,9 +895,12 @@ def render_index(host):
             'function ping(){try{fetch("/api/ping",{cache:"no-store"}).catch(function(){});}catch(e){}}'
             'ping();setInterval(ping,20000);'
             'document.addEventListener("visibilitychange",function(){if(!document.hidden)ping();});'
-            'function bye(){try{navigator.sendBeacon("/api/bye","1");}catch(e){}}'
+            # 2026-12-15：关页面信号要更靠得住——beacon 有可能被丢，就再补一条 keepalive fetch。
+            'function bye(){try{navigator.sendBeacon("/api/bye","1");}catch(e){}'
+            'try{fetch("/api/bye",{cache:"no-store",keepalive:true}).catch(function(){});}catch(e){}}'
             'window.addEventListener("pagehide",bye);'
             'window.addEventListener("beforeunload",bye);'
+            'window.addEventListener("unload",bye);'
             '})();</script>')
     html = html.replace('</body>', beat + '</body>', 1)
     # 「直播 / 点播」两个页签永远都在：没有点播数据的线路进去显示空态提示，不留死角也不藏页签
@@ -1040,6 +1023,24 @@ def _player_kind(exe):
     return 'other'
 
 
+def _unwrap_launcher(p):
+    """2026-12-15（台式机实测 50 秒才弹窗）：
+    Yaoplayer 这类「启动器 + 内核」双层播放器，外层 exe 启动要先做一轮自检/更新检查，
+    冷启动实测 52 秒，而它目录下 core-builds\\current\\同名 exe 才是真内核，直起 0.28 秒。
+    所以：只要 <目录>\\core-builds\\current\\<同名 exe> 存在，就跳过外壳直接开内核。"""
+    try:
+        p = (p or '').strip()
+        if not p or not os.path.isfile(p):
+            return p
+        base = os.path.basename(p)
+        core = os.path.join(os.path.dirname(p), 'core-builds', 'current', base)
+        if os.path.isfile(core):
+            return core
+    except Exception:
+        pass
+    return p
+
+
 def player_path():
     """按顺序找一个本机播放器：用户在界面里选的那一个 → config 写的 → PATH → 常见安装位置。
     mpv / Yaoplayer / VLC / PotPlayer 都认，找不到就返回 None（绝不内嵌网页播放）。"""
@@ -1065,7 +1066,7 @@ def mpv_path():
 
 
 # ---- 2026-12-01 用户定：播放器由用户自己选，界面里挑，不写死 ---------------------------------
-_KIND_LABEL = {'mpv': 'mpv 系（含 Yaoplayer / mpv-Atmos）', 'vlc': 'VLC',
+_KIND_LABEL = {'mpv': 'mpv 系播放器', 'vlc': 'VLC',
                'pot': 'PotPlayer', 'other': '其它播放器'}
 # 2026-12-02 用户「用系统播放器放很顺，但选择里没有」：加一个不动文件关联的虚拟项。
 # 它不是某个 exe，交给 Windows 默认程序打开（电影和电视 / Media Player / 用户自己设的默认）。
@@ -1488,9 +1489,9 @@ def _page_exit_seconds():
     if os.environ.get('IPTV_NO_PAGE_EXIT') == '1':
         return 0
     try:
-        v = int(CFG.get('page_exit_seconds', 120))
+        v = int(CFG.get('page_exit_seconds', 75))
     except Exception:
-        v = 120
+        v = 75
     return max(0, v)
 
 
@@ -1503,6 +1504,9 @@ def _page_ping():
 
 
 def _page_bye():
+    # 2026-12-15 用户重申「关闭页面，必须退出后台」：这里留一行日志，
+    # 以后能一眼看出「信号到底有没有到后台」——以前不留痕，退没退全靠猜。
+    log('收到页面关闭信号（2 秒内退出后台）')
     _PAGE['last'] = time.time()
     _PAGE['seen'] = True
     _PAGE['bye'] = time.time()
@@ -1788,287 +1792,6 @@ def _watch_quality(pid, title, kind):
                 pass
             time.sleep(_SAMPLE_INTERVAL)
     threading.Thread(target=run, daemon=True).start()
-
-
-# ── 播放中恢复看门狗 + M3U 多源主备 ─────────────────────────────────
-# 只负责 mpv 系进程内播放：VLC / PotPlayer / 系统播放器没有等价 IPC，保持原路径。
-# 所有动作都带 gen（换台代数）：旧台的故障线程绝不能把用户已经选的新台切走。
-_RECOVERY_LOCK = threading.RLock()
-_RECOVERY_POLL = 2.0
-_RECOVERY_STALL_SECS = 10.0
-_RECOVERY_START_SECS = 15.0
-_RECOVERY_STARVE_SECS = 5.0
-_RECOVERY_BACKOFF = (1.0, 2.0, 5.0)
-_RECOVERY = {
-    'gen': 0, 'active': False, 'code': '', 'title': '', 'kind': '',
-    'base_url': '', 'sources': [], 'src': 0, 'attempted': set(),
-    'busy': False, 'state': 'idle', 'message': '', 'reason': '',
-    'retry': 0, 'recoveries': 0, 'updated': 0.0,
-}
-
-
-def _recovery_new_state():
-    return {'armed': False, 'last_pos': None, 'last_cache_end': None,
-            'last_fw_bytes': None, 'last_activity': 0.0, 'starved_since': None}
-
-
-def _recovery_num(v):
-    try:
-        return float(v) if v is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _recovery_eval(st, sample, now):
-    """判一次播放健康。返回 '' / ended / buffer / stalled；只改传入的采样状态。
-
-    暂停永远不算坏；缓存仍在增长也算活着。首帧未确认前只看进度，不判死。
-    """
-    if sample.get('pause'):
-        st['last_activity'] = now
-        st['starved_since'] = None
-        return ''
-    pos = _recovery_num(sample.get('time-pos'))
-    cache = sample.get('demuxer-cache-state')
-    cache = cache if isinstance(cache, dict) else {}
-    cache_start = _recovery_num(cache.get('cache-start'))
-    cache_end = _recovery_num(cache.get('cache-end'))
-    reader_pts = _recovery_num(cache.get('reader-pts'))
-    fw_bytes = _recovery_num(cache.get('fw-bytes'))
-    cache_duration = _recovery_num(cache.get('cache-duration'))
-    if cache_duration is None and cache_start is not None and cache_end is not None:
-        cache_duration = max(0.0, cache_end - cache_start)
-
-    pos_advanced = pos is not None and (
-        st['last_pos'] is None or pos > float(st['last_pos']) + 0.25)
-    cache_end_advanced = cache_end is not None and (
-        st['last_cache_end'] is None or cache_end > float(st['last_cache_end']) + 0.25)
-    fw_advanced = fw_bytes is not None and (
-        st['last_fw_bytes'] is None or fw_bytes > float(st['last_fw_bytes']))
-    reader_advanced = (reader_pts is not None and pos is not None
-                       and reader_pts > pos + 0.5)
-    if pos is not None:
-        st['last_pos'] = pos
-    if cache_end is not None:
-        st['last_cache_end'] = cache_end
-    if fw_bytes is not None:
-        st['last_fw_bytes'] = fw_bytes
-
-    cache_growing = cache_end_advanced or fw_advanced or reader_advanced
-    made_progress = pos_advanced or cache_growing
-    if made_progress:
-        st['armed'] = True
-        st['last_activity'] = now
-        st['starved_since'] = None
-    if not st['armed']:
-        # 主源一开始就连接不上也要能切备用源；给 4K 冷启动留足 15 秒。
-        if not st['last_activity']:
-            st['last_activity'] = now
-        if now - float(st['last_activity']) >= _RECOVERY_START_SECS:
-            return 'stalled'
-        return ''
-    if sample.get('eof-reached'):
-        return 'ended'
-    if sample.get('core-idle') and not made_progress:
-        return 'ended'
-
-    buffering_state = _recovery_num(sample.get('cache-buffering-state'))
-    buffering = bool(sample.get('paused-for-cache')) or (
-        buffering_state is not None and buffering_state < 100.0)
-    cache_has_data = cache_duration is not None and cache_duration > 1.5
-    if buffering and not cache_growing and not cache_has_data:
-        if st['starved_since'] is None:
-            st['starved_since'] = now
-        elif now - float(st['starved_since']) >= _RECOVERY_STARVE_SECS:
-            return 'buffer'
-    else:
-        st['starved_since'] = None
-    if now - float(st['last_activity'] or 0.0) >= _RECOVERY_STALL_SECS:
-        return 'stalled'
-    return ''
-
-
-def _recovery_source_url(url, src):
-    """只改本地播放地址的 src 参数；src=0 时保持默认主源，不带多余参数。"""
-    parts = urllib.parse.urlsplit(url or '')
-    qs = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
-    qs.pop('src', None)
-    if int(src or 0) > 0:
-        qs['src'] = [str(int(src))]
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
-                                    urllib.parse.urlencode(qs, doseq=True), parts.fragment))
-
-
-def _recovery_prepare(url, title, kind):
-    """每次用户选台都推进 gen，并快照这个台的备用源数量。"""
-    code = _code_of(url) if kind == 'mpv' else ''
-    sources = []
-    if code:
-        try:
-            row = next((r for r in ensure_channels() if r.get('code') == code), None) or {}
-            raw = row.get('sources') or ([row.get('url')] if row.get('url') else [])
-            sources = [str(u) for u in raw if u]
-        except Exception:
-            sources = []
-    try:
-        src = int((urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get('src') or ['0'])[0])
-    except Exception:
-        src = 0
-    src = src if 0 <= src < max(1, len(sources)) else 0
-    with _RECOVERY_LOCK:
-        _RECOVERY['gen'] = int(_RECOVERY['gen']) + 1
-        _RECOVERY.update({
-            'active': bool(code), 'code': code, 'title': title or '', 'kind': kind,
-            'base_url': _recovery_source_url(url, 0), 'sources': sources, 'src': src,
-            'attempted': {src}, 'busy': False, 'state': 'idle', 'message': '',
-            'reason': '', 'retry': 0, 'recoveries': 0, 'updated': time.time(),
-        })
-        return int(_RECOVERY['gen'])
-
-
-def _recovery_current(gen):
-    with _RECOVERY_LOCK:
-        return int(gen or 0) == int(_RECOVERY['gen'])
-
-
-def _recovery_started(gen):
-    with _RECOVERY_LOCK:
-        if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
-            return
-        _RECOVERY.update(state='connecting', message='正在起播', updated=time.time())
-    threading.Thread(target=_watch_recovery, args=(gen,), daemon=True,
-                     name='stream-recovery').start()
-
-
-def _recovery_mark_progress(gen):
-    with _RECOVERY_LOCK:
-        if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
-            return
-        _RECOVERY.update(state='playing', message='', reason='', retry=0,
-                         attempted={int(_RECOVERY['src'])}, updated=time.time())
-
-
-def _recovery_snapshot():
-    with _RECOVERY_LOCK:
-        return {
-            'active': bool(_RECOVERY['active']), 'code': _RECOVERY['code'],
-            'title': _RECOVERY['title'], 'state': _RECOVERY['state'],
-            'message': _RECOVERY['message'], 'reason': _RECOVERY['reason'],
-            'source': int(_RECOVERY['src']) + 1,
-            'sources': max(1, len(_RECOVERY['sources'])),
-            'retry': int(_RECOVERY['retry']), 'max_retries': len(_RECOVERY_BACKOFF),
-            'recoveries': int(_RECOVERY['recoveries']), 'busy': bool(_RECOVERY['busy']),
-            'updated': float(_RECOVERY['updated'] or 0.0),
-        }
-
-
-def _recovery_run(gen, reason):
-    """故障恢复：备用源各试一次；都试过后对当前源做 1/2/5 秒退避重试。
-
-    mpv_play 返回成功只代表播放器接受了地址；是否真恢复由看门狗看到进度后确认。
-    """
-    with _RECOVERY_LOCK:
-        if (int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']
-                or _RECOVERY['busy']):
-            return False
-        _RECOVERY['busy'] = True
-        _RECOVERY['state'] = 'recovering'
-        _RECOVERY['reason'] = reason
-        _RECOVERY['recoveries'] = int(_RECOVERY['recoveries']) + 1
-        _RECOVERY['updated'] = time.time()
-        title = _RECOVERY['title']
-        base_url = _RECOVERY['base_url']
-        total = max(1, len(_RECOVERY['sources']))
-    log('播放恢复：%s，原因=%s' % (title, reason))
-
-    # 备用源按清单顺序，每轮每个地址只试一次。
-    while True:
-        with _RECOVERY_LOCK:
-            if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
-                return False
-            candidates = [i for i in range(total) if i not in _RECOVERY['attempted']]
-            if not candidates:
-                break
-            src = candidates[0]
-            _RECOVERY['attempted'].add(src)
-            _RECOVERY['message'] = '正在切换备用源 %d/%d：%s' % (src + 1, total, title)
-            _RECOVERY['updated'] = time.time()
-        ok, err = mpv_play(_recovery_source_url(base_url, src), title, recovery=gen)
-        if ok and _recovery_current(gen):
-            with _RECOVERY_LOCK:
-                if int(gen) != int(_RECOVERY['gen']):
-                    return False
-                _RECOVERY.update(src=src, busy=False, state='connecting',
-                                 message='等待备用源出画面', retry=0, updated=time.time())
-            return True
-        log('备用源 %d/%d 未能交给播放器：%s' % (src + 1, total, err or '未知原因'))
-
-    # 没有备用源，或备用源都未能加载：只对当前源做有限次退避重试。
-    while True:
-        with _RECOVERY_LOCK:
-            if int(gen) != int(_RECOVERY['gen']) or not _RECOVERY['active']:
-                return False
-            if int(_RECOVERY['retry']) >= len(_RECOVERY_BACKOFF):
-                _RECOVERY.update(busy=False, state='failed',
-                                 message='自动恢复未成功：%s' % title, updated=time.time())
-                _rlog_log('播放恢复失败', 级别='WARN', 台名=title, 原因=reason)
-                return False
-            idx = int(_RECOVERY['retry'])
-            _RECOVERY['retry'] = idx + 1
-            src = int(_RECOVERY['src'])
-            _RECOVERY['message'] = '正在恢复 %d/%d：%s' % (
-                idx + 1, len(_RECOVERY_BACKOFF), title)
-            _RECOVERY['updated'] = time.time()
-        time.sleep(_RECOVERY_BACKOFF[idx])
-        if not _recovery_current(gen):
-            return False
-        ok, err = mpv_play(_recovery_source_url(base_url, src), title, recovery=gen)
-        if ok and _recovery_current(gen):
-            with _RECOVERY_LOCK:
-                if int(gen) != int(_RECOVERY['gen']):
-                    return False
-                _RECOVERY.update(busy=False, state='connecting',
-                                 message='等待画面恢复', updated=time.time())
-            return True
-        log('同源恢复第 %d 次未成功：%s' % (idx + 1, err or '未知原因'))
-
-
-def _watch_recovery(gen):
-    """每 2 秒读一次真实播放状态；旧 gen、非 mpv、用户暂停都不动作。"""
-    time.sleep(4.0)
-    st = _recovery_new_state()
-    ipc_misses = 0
-    props = ('time-pos', 'pause', 'paused-for-cache', 'cache-buffering-state',
-             'demuxer-cache-state', 'eof-reached', 'core-idle')
-    while _recovery_current(gen):
-        with _RECOVERY_LOCK:
-            skip = not _RECOVERY['active'] or _RECOVERY['busy']
-        if skip:
-            time.sleep(_RECOVERY_POLL)
-            continue
-        sample = {p: _mpv_get_prop(p, timeout=0.8) for p in props}
-        if all(v is None for v in sample.values()):
-            ipc_misses += 1
-            if ipc_misses >= 3:
-                return                 # 播放器被用户关掉 / IPC 消失，不擅自重开窗口
-            time.sleep(_RECOVERY_POLL)
-            continue
-        ipc_misses = 0
-        try:
-            if _TS.get('paused'):
-                sample['pause'] = True
-        except Exception:
-            pass
-        was_armed = bool(st['armed'])
-        reason = _recovery_eval(st, sample, time.monotonic())
-        if not was_armed and st['armed']:
-            _recovery_mark_progress(gen)
-        if reason:
-            recovered = _recovery_run(gen, reason)
-            st = _recovery_new_state()
-            if not recovered and _recovery_snapshot().get('state') == 'failed':
-                return                 # 全部源和重试都失败，等用户下次选台，不重复报错
-        time.sleep(_RECOVERY_POLL)
 
 
 def _title_playlist(url, title):
@@ -2680,7 +2403,7 @@ _WARM_PAR = max(1, int(CFG.get('buffer_parallel') or 4))
 def _warm_segments(body, n=None):
     """清单发出去后，把后面几片**并发**预取进缓存（seq=20）。
 
-    实测（2026-12-03，运营商家宽）：
+    实测（2026-12-03，云南电信 116.52.233.90:30080）：
       · 单连接 1.37~1.62 MB/s（≈12 Mbps），CCTV-1 高清一片 4.3 MB 要 2.6~3.2 秒；
       · 4 路并发 5.09 MB/s（≈40 Mbps）。
     也就是说单连接只够刚好喂 7 Mbps 的高清、一点余量都没有（这就是「普通台也卡」），
@@ -2765,33 +2488,72 @@ def _stat_of(code):
         return dict(_STAT.get(code) or {})
 
 
+def _stat_line():
+    """当前线路标识（按网络版里 title 会跟网络变，天然把不同网络的样本分开）。"""
+    try:
+        return str(getattr(PROV, 'title', '') or CFG.get('provider') or '')
+    except Exception:
+        return ''
+
+
+_STAT_KEEP = 10                 # 每台只留最近 10 次实测
+_STAT_MAX_AGE = 14 * 86400      # 超过 14 天的样本自动作废
+
+
+def _stat_recent(it):
+    """取「当前线路 + 14 天内」的样本 [(ts, 秒)]；秒 <=0 表示那次失败。"""
+    if not it or (it.get('line') and it.get('line') != _stat_line()):
+        return []
+    now = time.time()
+    out = []
+    for s in (it.get('recent') or []):
+        try:
+            ts, sec = float(s[0]), float(s[1])
+        except Exception:
+            continue
+        if now - ts <= _STAT_MAX_AGE:
+            out.append((ts, sec))
+    return out
+
+
 def _stat_level(it):
-    """bad=大概率卡（失败≥2 或均值≥6 秒）；slow=起播偏慢（≥4 秒）；''=正常。"""
-    ok = int(it.get('ok') or 0)
-    fail = int(it.get('fail') or 0)
-    avg = (float(it.get('sum') or 0.0) / ok) if ok else 0.0
-    if fail >= 2 or (ok >= 2 and avg >= 6.0):
+    """只认最近样本（2026-12-15 用户反馈「不慢的台被标成慢」）：
+       bad ：最近失败 ≥2 次，或最近 ≥3 次成功平均 ≥6 秒
+       slow：最近 ≥3 次成功平均 ≥4.5 秒
+       样本不足 3 次一律不标——以前拿累计平均、1 次冷启动就贴「慢」，全是误报。"""
+    rec = _stat_recent(it)
+    fails = len([s for s in rec if s[1] <= 0])
+    secs = [s[1] for s in rec if s[1] > 0]
+    if fails >= 2:
         return 'bad'
-    if ok >= 1 and avg >= 4.0:
-        return 'slow'
+    if len(secs) >= 3:
+        avg = sum(secs) / len(secs)
+        if avg >= 6.0:
+            return 'bad'
+        if avg >= 4.5:
+            return 'slow'
     return ''
+
+
+def _stat_avg(it):
+    secs = [s[1] for s in _stat_recent(it) if s[1] > 0]
+    return round(sum(secs) / len(secs), 1) if secs else 0.0
 
 
 def _stat_bump(code, ok=True, secs=None, name=''):
     if not code:
         return
     try:
+        line = _stat_line()
         with _STAT_LOCK:
-            it = _STAT.get(code) or {'name': name, 'ok': 0, 'fail': 0, 'sum': 0.0, 'last': 0.0, 'at': ''}
-            if name:
-                it['name'] = name
-            if ok:
-                it['ok'] = int(it.get('ok') or 0) + 1
-                if secs and secs > 0:
-                    it['sum'] = round(float(it.get('sum') or 0.0) + float(secs), 2)
-                    it['last'] = round(float(secs), 2)
-            else:
-                it['fail'] = int(it.get('fail') or 0) + 1
+            it = _STAT.get(code) or {}
+            if it.get('line') and it.get('line') != line:
+                it = {}                                  # 换线路了，旧样本不作数
+            it['name'] = name or it.get('name') or ''
+            it['line'] = line
+            rec = list(it.get('recent') or [])
+            rec.append([round(time.time()), round(float(secs), 2) if (ok and secs) else -1.0])
+            it['recent'] = rec[-_STAT_KEEP:]
             it['at'] = time.strftime('%Y-%m-%d %H:%M:%S')
             _STAT[code] = it
         _STAT_DIRTY[0] = time.time()
@@ -3292,22 +3054,27 @@ def _play_async(u, t, t0):
     _watch_play(pid, t, u, t0)
 
 
-def mpv_play(url, title='', recovery=False):
-    exe = player_path()
+def mpv_play(url, title=''):
+    # 2026-12-15：界面/config 里照旧认用户选的 Yaoplayer.exe，只在实际启动时跳过外层启动器
+    # （启动器冷启动 52 秒；同目录 core-builds\current\Yaoplayer.exe 是真内核，1.3 秒出窗口）。
+    # 注意：内核自己目录里没有 portable_config，直接起会「窗口一闪/黑屏」（实测 6 秒内退出、
+    # IPC 都连不上）；必须把外层那套配置目录用 --config-dir 指过去，才是 gpu-next 正常出画面。
+    _chosen = player_path()
+    exe = _unwrap_launcher(_chosen)
+    _extra = []
+    if exe and _chosen and os.path.normcase(exe) != os.path.normcase(_chosen):
+        _cfg = os.path.join(os.path.dirname(_chosen), 'portable_config')
+        if os.path.isdir(_cfg):
+            _extra = ['--config-dir=' + _cfg]
     if not exe:
         return False, ('没找到本机播放器：装一个 mpv 或 VLC（推荐 VLC，官网直装），'
                        '或把任意播放器 exe 的完整路径填进 config.json 的 mpv 列表')
     kind = _player_kind(exe)
     if kind == 'system':
-        _recovery_prepare(url, title, kind)
         return _play_with_system(url, title)
     # 4K 降负只对 mpv 系（含 Yaoplayer 套壳）生效：VLC / PotPlayer 不认这些参数，绝不带。
     lowcost = bool(kind == 'mpv' and _is_4k_title(title))
-    gen = int(recovery or 0) or _recovery_prepare(url, title, kind)
     with _mpv_lock:
-        # 快速连点 / 自动恢复同时发生时，只有最后一次选台有权动播放器。
-        if not _recovery_current(gen):
-            return False, '这次播放已被更新的选台取消'
         try:
             # 不管哪种播放器，都只留一个窗口：能复用的复用，不能复用的先关自己那个
             src = _title_playlist(url, title) if title else url
@@ -3382,6 +3149,8 @@ def mpv_play(url, title='', recovery=False):
                 _MPV_SNAP.clear()
                 args = [src or url, '--force-window=yes', '--keep-open=yes',
                         '--input-ipc-server=' + CFG['mpv_pipe'], '--no-terminal']
+                if _extra:
+                    args.extend(_extra)     # 内核直起时补上外层播放器的配置目录（不然黑屏）
                 if title:
                     args.append('--title=' + title)
                 if lowcost:
@@ -3449,6 +3218,8 @@ def mpv_play(url, title='', recovery=False):
                             '--vo=gpu', '--hwdec=d3d11va-copy', '--cache=yes',
                             '--demuxer-readahead-secs=20', '--demuxer-max-bytes=256MiB',
                             '--scale=spline36', '--dscale=spline36', '--tone-mapping=bt.2390']
+                    if _extra:
+                        safe.extend(_extra)
                     if title:
                         safe.append('--title=' + title)
                     if os.environ.get('IPTV_MUTE') == '1':
@@ -3479,8 +3250,6 @@ def mpv_play(url, title='', recovery=False):
             if kind != 'mpv':
                 with _QLOCK:
                     _QUALITY.update(last=None, samples=0, title='', kind=kind, gen=int(_QUALITY.get('gen') or 0) + 1)
-            elif not recovery:
-                _recovery_started(gen)
             return True, ''
         except Exception as e:
             return False, str(e)
@@ -4165,6 +3934,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({'ok': True})
                 return
 
+            # 2026-12-15：手动/自测用——让外壳自己用浏览器打开页面，并把结果回给调用方
+            if path == '/api/openpage':
+                self._json({'ok': True, 'url': _open_page(PORT)})
+                return
+
             if path == '/api/player.json':
                 # 2026-12-01：播放器由用户自己选，前端弹窗读这个
                 self._json(player_payload(), indent=2)
@@ -4364,14 +4138,10 @@ class Handler(BaseHTTPRequestHandler):
                 out = {}
                 for k, v in snap.items():
                     v['level'] = _stat_level(v)
-                    ok = int(v.get('ok') or 0)
-                    v['avg'] = round((float(v.get('sum') or 0.0) / ok), 1) if ok else 0.0
+                    v['avg'] = _stat_avg(v)
+                    v['fail'] = len([s for s in _stat_recent(v) if s[1] <= 0])
                     out[k] = v
                 self._json({'channels': out})
-                return
-
-            if path == '/api/recovery/status':
-                self._json(_recovery_snapshot())
                 return
 
             if path == '/api/rec/start':
@@ -4553,8 +4323,7 @@ class Handler(BaseHTTPRequestHandler):
 
             m = re.match(r'^/ch/([A-Za-z0-9_\-]+)\.m3u8$', path)
             if m:
-                src = int((q.get('src') or ['0'])[0] or 0)
-                body = PROV.live_playlist(m.group(1), host, src=src)
+                body = PROV.live_playlist(m.group(1), host)
                 self._send(200, body, 'application/vnd.apple.mpegurl')
                 return
 
@@ -4806,6 +4575,125 @@ def lan_ip():
         return '127.0.0.1'
 
 
+def _port_free(port):
+    """这个端口能不能绑上（能绑就是空着的）"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(('0.0.0.0', port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _probe_self(port, timeout=1.5):
+    """端口上已经有一个外壳在跑，就返回它的 /api/meta；否则 None。
+
+    2026-12-15 用户报「打不开」：双击第二次时新进程撞端口直接退出，
+    页面没人开 → 看着像没反应。改成「先认人、再决定谁起服务」。
+    """
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:%d/api/meta' % port,
+                                   timeout=timeout) as r:
+            d = json.loads(r.read().decode('utf-8', 'ignore') or '{}')
+    except Exception:
+        return None
+    return d if isinstance(d, dict) and d.get('title') else None
+
+
+def _free_port(start, tries=20):
+    for p in range(start, start + tries):
+        if _port_free(p):
+            return p
+    return 0
+
+
+def _default_browser():
+    """读系统真正的默认浏览器（2026-12-15 用户定：只用默认的，不许乱跳）
+    http/https 的 UserChoice → ProgId → HKCR\\<ProgId>\\shell\\open\\command 里的 exe。
+    """
+    try:
+        import winreg
+    except Exception:                              # noqa: BLE001
+        return None
+    for _proto in ('https', 'http'):
+        try:
+            _k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'SOFTWARE\Microsoft\Windows\Shell\Associations\UrlAssociations'
+                                '\\' + _proto + r'\UserChoice')
+            _prog = winreg.QueryValueEx(_k, 'ProgId')[0]
+            winreg.CloseKey(_k)
+        except Exception:                          # noqa: BLE001
+            continue
+        if not _prog:
+            continue
+        try:
+            _k2 = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT,
+                                 _prog + r'\shell\open\command')
+            _cmd = winreg.QueryValueEx(_k2, '')[0]
+            winreg.CloseKey(_k2)
+        except Exception:                          # noqa: BLE001
+            continue
+        _m = re.match(r'^\s*"([^"]+)"', _cmd or '')
+        if not _m:
+            _m = re.match(r'^\s*(\S+\.exe)', _cmd or '', re.I)
+        if _m and os.path.isfile(_m.group(1)):
+            return _m.group(1), _prog
+    return None
+
+
+def _open_page(port):
+    """用**系统默认浏览器**打开外壳页面（只在端口真起来之后调）
+
+    2026-12-15 实测与用户定调：
+      ① 这台机器上 os.startfile('http://...') / webbrowser.open 都是「不报错也不起浏览器」；
+      ② Edge/Chrome 在管理员权限下会以返回码 21 立刻退出，只有非管理员的会话才正常；
+      ③ 用户明确要求：只用真正的默认浏览器，不要在几个浏览器之间乱跳。
+    所以这里只做三件事：读默认浏览器 → 直起它 → 不行才把地址交回系统 ShellExecute。
+    """
+    url = 'http://127.0.0.1:%d/' % port
+    _def = _default_browser()
+    if _def:
+        _exe, _prog = _def
+        try:
+            _p = subprocess.Popen([_exe, url], close_fds=True,
+                                  creationflags=0x08000000)   # 0x08000000=不弹黑框
+            time.sleep(1.5)
+            if _p.poll() is None:
+                log('页面用默认浏览器打开：%s（%s，pid=%d）'
+                    % (_prog, os.path.basename(_exe), _p.pid))
+                return url
+            log('默认浏览器 %s 起来就退了（返回码 %s），改为交给系统打开'
+                % (os.path.basename(_exe), _p.returncode))
+        except Exception as _e:                    # noqa: BLE001
+            log('默认浏览器起不来：%r' % (_e,))
+    else:
+        log('查不到系统默认浏览器，直接交给系统打开')
+    try:
+        os.startfile(url)
+        log('页面交给系统默认浏览器（startfile）')
+    except Exception as _e:                        # noqa: BLE001
+        log('系统默认浏览器也起不来：%r' % (_e,))
+    return url
+
+
+def _ensure_page(port, wait=2.5):
+    """双击后页面必须自己弹出来：等一会儿还没有页面来 ping，就自己开一次。
+
+    2026-12-15 用户反馈「反应有点慢」：原来等 8 秒才开始开页面，体感就是双击后发呆。
+    现在只等 2.5 秒（够 launch.py 那边先开的情况），没页面就自己直起浏览器。
+    """
+    _t0 = time.time()
+    while time.time() - _t0 < wait:
+        if _PAGE.get('seen'):
+            return
+        time.sleep(0.3)
+    if _PAGE.get('seen'):
+        return
+    log('启动后 %.1f 秒没等到页面连上来，自己打开一次：%s' % (wait, _open_page(port)))
+
+
 def main():
     import argparse
     global PORT
@@ -4814,6 +4702,27 @@ def main():
     ap.add_argument('--provider', default=None)
     a = ap.parse_args()
     PORT = a.port
+
+    # ① 端口上已经有外壳在跑：不再起第二个，只把页面指过去（双击第二次不再「没反应」）
+    _run = _probe_self(PORT)
+    log('启动检查：端口 %d %s' % (PORT, ('已有外壳在跑（%s）' % _run.get('title')) if _run else '空闲或可换'))
+    if _run:
+        log('已有外壳在 %d 端口运行（%s），这次只打开它的页面，不再起第二个'
+            % (PORT, _run.get('title')))
+        print('已在运行：%s' % _open_page(PORT))
+        return
+
+    # ② 端口被别的程序占了：往后找一个空端口用，别因此起不来
+    _open_after_bind = False
+    if not _port_free(PORT):
+        _alt = _free_port(PORT + 1)
+        if not _alt:
+            log('端口 %d 被别的程序占用，往后 20 个端口也没空' % PORT)
+            print('端口 %d 被别的程序占用，且没有可用端口' % PORT)
+            raise SystemExit(2)
+        log('端口 %d 被别的程序占用，这次改用 %d' % (PORT, _alt))
+        PORT = _alt
+        _open_after_bind = True
     if a.provider and a.provider != PROV.name:
         globals()['PROV'] = Provider(a.provider)
 
@@ -4823,15 +4732,34 @@ def main():
                         provider=PROV.name, role='server')
     except Exception:                              # noqa: BLE001
         pass
-    ensure_channels(force=True)
-    if PROV.caps.get('epg'):
-        ensure_epg(force=True)
+    # 2026-12-15 用户反馈「半天才出来」：频道表 / 节目单原来在 bind 之前同步拉，
+    # 端口要等它们拉完才开始听——页面就干等好几秒。改成先 bind 再后台预热，
+    # 页面请求进来时 ensure_channels/ensure_epg 会自己按需补（页面会先出骨架）。
+    def _warm():
+        try:
+            ensure_channels(force=True)
+        except Exception as _e:                    # noqa: BLE001
+            log('预热频道表失败（不影响起服务）: %r' % (_e,))
+        try:
+            if PROV.caps.get('epg'):
+                ensure_epg(force=True)
+        except Exception as _e:                    # noqa: BLE001
+            log('预热节目单失败（不影响起服务）: %r' % (_e,))
+
     threading.Thread(target=_background, daemon=True).start()
     threading.Thread(target=_health_loop, daemon=True).start()   # 全量可播性巡检（低并发）
     threading.Thread(target=_page_watch_loop, daemon=True).start()   # 页面关了自动退出（seq=15）
     threading.Thread(target=_logo_prefetch_loop, daemon=True).start()   # 台标后台预取（seq=25）
 
-    srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
+    try:
+        srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
+    except OSError:
+        _run = _probe_self(PORT)                   # 刚好被另一个外壳抢先绑上了
+        if _run:
+            log('端口刚被另一个外壳绑上，直接打开它的页面')
+            print('已在运行：%s' % _open_page(PORT))
+            return
+        raise
     log('外壳已启动：版本=%s  线路=%s  端口=%d  频道=%d  点播=%s'
         % (BUILD_ID, PROV.name, PORT, len(_cache['ch']), '有' if PROV.caps.get('vod') else '无'))
     # 热更通道：端口起来后自证 + 定时查补丁。通道坏了只少热更，绝不影响放片。
@@ -4845,6 +4773,12 @@ def main():
         log('热更通道没起来（不影响播放）: %r' % (_e,))
     print('本机  http://127.0.0.1:%d/' % PORT)
     print('局域网 http://%s:%d/' % (lan_ip(), PORT))
+    if _open_after_bind:                            # 换了端口，页面得我们自己开
+        _open_page(PORT)
+    else:
+        # 正常启动：exe 里 launch.py 那次打开在本机会静默失败，这里补一道
+        threading.Thread(target=_ensure_page, args=(PORT,), daemon=True).start()
+    threading.Thread(target=_warm, daemon=True).start()   # 频道表/节目单后台预热
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
