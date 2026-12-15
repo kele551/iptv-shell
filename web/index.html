@@ -1011,32 +1011,6 @@ async function loadChStat(){
 }
 loadChStat(); setInterval(loadChStat, 60000);
 
-/* 播放恢复：只在真正进入恢复时提示，起播和正常播放不反复打扰。 */
-var playRecovery={key:'',was:false};
-async function recoveryPoll(){
-  try{
-    const d=await j('/api/recovery/status');
-    if(!d||!d.active){playRecovery.key='';playRecovery.was=false;return;}
-    const key=[d.state,d.message,d.source,d.retry,d.recoveries].join('|');
-    const recovering=d.state==='recovering'||(d.state==='connecting'&&(d.recoveries||0)>0);
-    if(recovering){
-      if(key!==playRecovery.key&&d.message) toast(d.message);
-      playRecovery.was=true;
-    }else if(d.state==='playing'){
-      if(playRecovery.was){
-        const src=(d.sources||1)>1?'（源'+d.source+'/'+d.sources+'）':'';
-        toast('播放已恢复：'+(d.title||'')+src);
-      }
-      playRecovery.was=false;
-    }else if(d.state==='failed'){
-      if(key!==playRecovery.key) toast(d.message||'自动恢复未成功',true);
-      playRecovery.was=false;
-    }
-    playRecovery.key=key;
-  }catch(e){}
-}
-setInterval(recoveryPoll,2000);
-
 /* 录制：录的是本机代理出来的分片，原始 TS，不重编码、不多占一路带宽 */
 var recOn=false, recSecs=0;
 function recLabel(){
