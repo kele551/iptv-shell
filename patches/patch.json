@@ -1,9 +1,10 @@
 {
   "app": "shell",
-  "created": "2026-12-15 19:42:43",
+  "created": "2026-12-15 22:17:52",
   "files": {
-    "错误上报.py": "a7bf2bd1dd88aa35c5a843d65efb92d34a37115af8f1d5c35834f39cc4859ab2"
+    "server.py": "fa6c55fe743fa919d13761dd2d19350c070b414d16eceb16a6982c6abaafffdc",
+    "web/index.html": "271518923d54194de84691b636b08fbe0947290cf39f094647908d201aacabbd"
   },
   "min_launcher": "1.1.14",
-  "seq": 28
+  "seq": 29
 }
