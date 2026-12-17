@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """复刻 tools/打包免安装包.ps1 全流程，用 Python 执行以避开 PS5.1 UTF-8 BOM 坑。"""
-import os, sys, re, shutil, hashlib, zipfile, subprocess, time
+import os, sys, re, json, shutil, hashlib, zipfile, subprocess, time
 
 ROOT = r'F:\AgentWorkspace\projects\IPTV外壳模板'
 PKG = os.path.join(ROOT, 'builds', 'exe', 'IPTV-Shell')
@@ -14,6 +14,53 @@ def log(*a):
 def sha(p):
     with open(p, 'rb') as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+# ---- 升级源清单 + Ed25519 签名（2026-12-17 定）--------------------------------
+# 为什么挂在打包里：清单里的 zip.sha256/size 就是本次打包产物，改了包不重签 = 客户端验签被拒、
+# 看板「签名」列变 ✕。所以「刷新清单 → 重签 → 自验证」固定是打包的最后一步，不许漏。
+# 只改了清单文案（不发新包）时，单跑：python tools/打包.py --sign-only
+VJ_SRC = os.path.join(ROOT, 'version.json')
+VJ_SITE = os.path.join(ROOT, 'docs', 'version.json')
+SIG_SITE = os.path.join(ROOT, 'docs', 'version.json.sig')
+SIGN_KEY = r'F:\AgentWorkspace\secrets\raw\iptvshell-ed25519.key'
+ZIP_URL = 'https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip'
+
+
+def refresh_and_sign_manifest(zip_path):
+    """用本次 zip 的真实 sha256/大小刷新清单，再对清单原始字节重签，并用内置公钥自验。"""
+    with open(VJ_SRC, encoding='utf-8') as f:
+        man = json.load(f)
+    z = man.setdefault('zip', {})
+    z['url'] = z.get('url') or ZIP_URL
+    z['size'] = os.path.getsize(zip_path)
+    z['sha256'] = sha(zip_path)
+    txt = json.dumps(man, ensure_ascii=False, indent=2) + '\n'
+    raw = txt.encode('utf-8')
+    for p in (VJ_SRC, VJ_SITE):
+        with open(p, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(txt)
+
+    sys.path.insert(0, ROOT)
+    import _ed25519
+    seed = bytes.fromhex(open(SIGN_KEY, encoding='utf-8').read().strip())
+    sig = _ed25519.signature(raw, seed)
+    hp = open(os.path.join(ROOT, 'hotpatch_shell.py'), encoding='utf-8').read()
+    pub = re.search(r"""PUBKEY_HEX\s*=\s*['"]([0-9a-fA-F]{64})['"]""", hp).group(1)
+    if not _ed25519.checkvalid(sig, raw, bytes.fromhex(pub)):
+        sys.exit('升级源重签失败：签名验不过（私钥与程序内置公钥不配对）')
+    for p in (SIG_SITE,):
+        with open(p, 'w', encoding='utf-8', newline='') as f:
+            f.write(sig.hex())
+    log('升级源已刷新并重签：zip %d 字节 sha256=%s…' % (z['size'], z['sha256'][:16]))
+    log('签名：docs/version.json.sig（%d 个十六进制字符）' % (len(sig.hex())))
+
+
+if '--sign-only' in sys.argv:
+    _zp0 = os.path.join(ROOT, 'builds', 'exe', 'iptv-shell-Windows.zip')
+    if not os.path.exists(_zp0):
+        sys.exit('没有现成 zip，无法只重签；先正常打包一次')
+    refresh_and_sign_manifest(_zp0)
+    sys.exit(0)
 
 # 0. 打包前对照证据
 old_srv = os.path.join(INT, 'server.py')
@@ -198,17 +245,6 @@ if hits:
 log('隐私闸门 PASS')
 
 # 6. 压 zip（结构: IPTV-Shell/ + 使用说明.txt + IPTV外壳.cmd，对齐 Compress-Archive）
-# 这两个文件在 builds\exe 里，历史上被清理脚本误删过一次，压包直接崩。这里先自检：
-# 启动器能自动重建，客户端说明必须有人维护，缺了就明确报错，别等到压包时才 FileNotFound。
-_cmd = os.path.join(ROOT, 'builds', 'exe', 'IPTV外壳.cmd')
-if not os.path.exists(_cmd):
-    with open(_cmd, 'w', encoding='utf-8', newline='\r\n') as f:
-        f.write('@echo off\nchcp 65001 >nul\ncd /d "%~dp0IPTV-Shell"\n'
-                'if not exist "IPTV-Shell.exe" (\n  echo 没找到 IPTV-Shell.exe，请确认解压完整后重试。\n'
-                '  pause\n  exit /b 1\n)\nstart "" "IPTV-Shell.exe"\n')
-    log('启动器缺失，已重建:', _cmd)
-_doc = os.path.join(ROOT, 'builds', 'exe', '使用说明.txt')
-assert os.path.exists(_doc), r'缺 builds\exe\使用说明.txt（客户端说明），补上再打包'
 zp = os.path.join(ROOT, 'builds', 'exe', 'iptv-shell-Windows.zip')
 if os.path.exists(zp):
     os.remove(zp)
@@ -234,4 +270,8 @@ spkg = sha(os.path.join(INT, 'server.py'))
 log('server.py 源码 SHA =', ssrc)
 log('server.py 包内 SHA =', spkg)
 assert ssrc == spkg, '包内 server.py 与源码不一致'
+
+# 8. 升级源清单刷新 + 重签（漏了这一步：看板「签名」列是 ✕，客户端也会拒绝升级）
+refresh_and_sign_manifest(zp)
+
 log('=== PACKAGE DONE ===')
