@@ -115,7 +115,8 @@ def _find_m3u():
 
 
 def _operator():
-    """当前出口是哪个运营商；连不上就不写，界面退回「当前网络」。"""
+    """当前出口是哪个运营商；连不上就不写，界面退回「当前网络」。
+    2026-12-18：境外出口（日本 / 美国…）也认出来，标题显示「日本 IPTV」而不是光秃秃「IPTV」。"""
     try:
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request('https://myip.ipip.net',
@@ -128,6 +129,13 @@ def _operator():
                       ('广电', '中国广电'), ('铁通', '中国铁通'), ('教育网', '教育网')):
         if key in txt:
             return full
+    # 没有国内运营商字样 → 多半是境外出口，取「来自于：」后面的地名（日本、美国…）
+    for sep in ('来自于：', '来自于:'):
+        if sep in txt:
+            parts = txt.split(sep, 1)[1].split()
+            if parts and parts[0] not in ('中国', 'China'):
+                return parts[0]
+            break
     return ''
 
 

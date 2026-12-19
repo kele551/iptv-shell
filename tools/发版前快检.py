@@ -730,6 +730,23 @@ def check_page_exit():
                 pass
 
 
+# ---------- ④¾ 天气胶囊（Open-Meteo 免 key，前端直取；拉不到整块隐藏） ----------
+def check_weather():
+    # 2026-12-19 重做：头栏胶囊 -> 图标+温度+天气词+城市的小簇（Meteocons 图标内联）。
+    # 判据跟着改：元素还在、两路 Open-Meteo 取数在、拉不到时整簇隐藏、图标表在。
+    web = open(os.path.join(PROJ, "web", "index.html"), encoding="utf-8").read()
+    has_el = ('id="wx"' in web)
+    has_api = ('api.open-meteo.com' in web and 'air-quality-api.open-meteo.com' in web)
+    hidden_ok = ('.badge.wx[hidden]' in web or '#wx[hidden]' in web)
+    has_icon = ('WX_ICONS' in web and 'wxIco' in web)
+    ok = has_el and has_api and hidden_ok and has_icon
+    add(ok, "头栏天气小簇能显示",
+        "index.html 头栏有 #wx（图标+温度+天气词+城市）+ Open-Meteo 两路取数 + 拉不到隐藏"
+        if ok else
+        "缺元素/缺接口/缺隐藏规则/缺图标表（el=%s api=%s hidden=%s icon=%s）"
+        % (has_el, has_api, hidden_ok, has_icon))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true")
@@ -747,6 +764,7 @@ def main():
     check_update_hint()
     check_page_exit()
     check_logo()
+    check_weather()
     if not a.no_ui:
         check_ui()
     check_upgrade()
