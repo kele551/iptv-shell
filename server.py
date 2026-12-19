@@ -34,6 +34,50 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# ── 出站代理策略（2026-12-19）────────────────────────────────────────────
+# 症状：一开机全台 503（边下边发/整片取回退都 503），播放器起来又秒退。
+# 实测同一上游 http://61.166.125.16:78/：直连 HTTP 200，走系统代理 HTTP 503。
+# 运营商真线是公网/专线地址，经 v2rayN 之类转出去必被拒；EPG 那条路早就禁了代理，
+# 但外壳自己取片（边下边发 / 整段取回退）用的是 urllib 默认 opener，会吃系统代理。
+# 这里装一个按目标主机判断的 opener：运营商与内网/回环一律直连，其余仍按系统代理。
+_DIRECT_HOST_PREFIXES = (
+    '127.', 'localhost', '0.0.0.0', '::1',
+    '10.', '192.168.', '169.254.',
+    '172.16.', '172.17.', '172.18.', '172.19.', '172.20.', '172.21.', '172.22.',
+    '172.23.', '172.24.', '172.25.', '172.26.', '172.27.', '172.28.', '172.29.',
+    '172.30.', '172.31.',
+    '61.166.',      # 云南电信 IPTV（EPG + 取流）
+    '222.172.',     # 同一套系统常见出口
+    '116.52.', '116.53.',   # 云南电信流媒体段（实测取流地址落在这里）
+)
+
+
+def _host_direct(host: str) -> bool:
+    h = (host or '').strip().lower()
+    if h.startswith('['):
+        h = h.split(']')[0].lstrip('[')
+    h = h.split(':')[0]
+    for pre in _DIRECT_HOST_PREFIXES:
+        if h == pre or h.startswith(pre):
+            return True
+    return False
+
+
+class _LineProxyHandler(urllib.request.ProxyHandler):
+    """运营商/内网直连，其余沿用系统代理（不改公网清单的老行为）。"""
+
+    def proxy_open(self, req, proxy, type):
+        if _host_direct(getattr(req, 'host', '')):
+            return None          # 不 set_proxy，交给 HTTPHandler 直连
+        return urllib.request.ProxyHandler.proxy_open(self, req, proxy, type)
+
+
+urllib.request.install_opener(urllib.request.build_opener(_LineProxyHandler()))
+# 取流那几处 100% 是运营商侧（实测 116.52.233.90:30080），一律直连，不靠 IP 段猜。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+
 def _resolve_base():
     """资源根：web/ providers/ data/ tools/ 所在目录。
 
@@ -2045,7 +2089,7 @@ def _seg_stream_generic(u, rng=None):
         h['User-Agent'] = ua
     if rng:
         h['Range'] = rng
-    r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+    r = _DIRECT_OPENER.open(urllib.request.Request(url, headers=h), timeout=30)
     hd = {'Content-Type': r.headers.get('Content-Type') or 'video/mp2t',
           'Content-Length': r.headers.get('Content-Length'),
           'Content-Range': r.headers.get('Content-Range')}
@@ -2097,7 +2141,7 @@ def _serve_progressive(handler, u, rng=None):
     if ua:
         h['User-Agent'] = ua
     try:
-        r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30)
+        r = _DIRECT_OPENER.open(urllib.request.Request(url, headers=h), timeout=30)
     except Exception as e:
         log('边下边发：连上游失败，退整片取 %s' % e)
         return False
@@ -2145,7 +2189,7 @@ def _serve_progressive(handler, u, rng=None):
             hh = dict(h)
             hh['Range'] = 'bytes=%d-' % got
             try:
-                r2 = urllib.request.urlopen(urllib.request.Request(url, headers=hh), timeout=10)
+                r2 = _DIRECT_OPENER.open(urllib.request.Request(url, headers=hh), timeout=10)
             except Exception:
                 break
             try:
@@ -2315,7 +2359,7 @@ def _seg_full(url, ua, budget=6.0):
         if rg:
             hh['Range'] = rg
         try:
-            r = urllib.request.urlopen(urllib.request.Request(uu, headers=hh), timeout=30)
+            r = _DIRECT_OPENER.open(urllib.request.Request(uu, headers=hh), timeout=30)
             b = r.read()
             if rg and getattr(r, 'status', 200) == 206:
                 b = best + b
