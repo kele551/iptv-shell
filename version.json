@@ -1,0 +1,16 @@
+{
+  "app": "shell",
+  "version": "1.1.1",
+  "released": "2027-01-01",
+  "release_url": "https://github.com/kele551/iptv-shell/releases/latest",
+  "pack": "zip",
+  "exe": {
+    "url": "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip",
+    "urls": [
+      "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
+    ],
+    "size": 12278784,
+    "sha256": "540afc7ddd1a79369136aa00d0f608574869aa43ddd704723c8229c12026be36"
+  },
+  "notes": "修图标（assets/app.png 参与重编 + 窗口图标 WM_SETICON）；按 Rust 社区规范整改。"
+}
