@@ -9,8 +9,8 @@
     "urls": [
       "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
     ],
-    "size": 12278784,
-    "sha256": "540afc7ddd1a79369136aa00d0f608574869aa43ddd704723c8229c12026be36"
+    "size": 12279296,
+    "sha256": "706070879dc77c63ddbb9b974782a0c9395bf7b21e2b8fca8553a105fb073e4e"
   },
-  "notes": "修图标（assets/app.png 参与重编 + 窗口图标 WM_SETICON）；按 Rust 社区规范整改。"
+  "notes": "修图标（assets/app.png 参与重编 + 窗口图标 WM_SETICON）；按 Rust 社区规范整改；升级清单加降级保护（CDN 陈旧缓存不再把用户往旧版推）。"
 }
