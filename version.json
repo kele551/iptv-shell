@@ -9,8 +9,8 @@
     "urls": [
       "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
     ],
-    "size": 12281856,
-    "sha256": "e0584d7a267e0c991a13c68c01b5f86b38734a06b56367c6a8ba5a8c165e9687"
+    "size": 12284928,
+    "sha256": "ee724e295e992e672a834a184a94eeab217dae8f1c8787ebad9a49948a26fc9d"
   },
   "notes": "D 盘装机副本自动同步：程序启动时把 D:\\Program Files 那份换成自身同一份文件，并清掉替换留下的 .old 备份；升级清单只认 raw 一个源，避开 CDN 陈旧缓存；版本号固定 1.1.1 不再迭代。"
 }
