@@ -9,8 +9,8 @@
     "urls": [
       "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
     ],
-    "size": 12281344,
-    "sha256": "d4fde45ffc75b42376585a0b048c69ba9fe469d7cc27cacd669b65d760f939a7"
+    "size": 12281856,
+    "sha256": "e0584d7a267e0c991a13c68c01b5f86b38734a06b56367c6a8ba5a8c165e9687"
   },
-  "notes": "修图标（assets/app.png 参与重编 + 窗口图标 WM_SETICON）；按 Rust 社区规范整改；升级清单加降级保护（CDN 陈旧缓存不再把用户往旧版推）。"
+  "notes": "D 盘装机副本自动同步：程序启动时把 D:\\Program Files 那份换成自身同一份文件，并清掉替换留下的 .old 备份；升级清单只认 raw 一个源，避开 CDN 陈旧缓存；版本号固定 1.1.1 不再迭代。"
 }
