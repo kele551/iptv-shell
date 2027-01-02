@@ -1,0 +1,29 @@
+name: 仓库面卫生闸门
+# 只放安装包/清单的公开仓库：源码一律不进仓库。
+# 自包含判据（替代已 404 的共享判据 tools/gate_ci.py）：
+#   出现白名单以外的文件 —— 判红；缺 README.md —— 判红。
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  surface:
+    name: 仓库面卫生
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 只允许 README/LICENSE/assets/docs/screenshots/清单/工作流
+        run: |
+          set -euo pipefail
+          allow='^(README\.md|LICENSE|LICENSE\.md|\.gitattributes|\.gitignore|update\.json|version\.json|assets/|docs/|screenshots/|\.github/workflows/)'
+          bad=$(find . -path ./.git -prune -o -type f -print | sed 's|^\./||' | grep -Ev "$allow" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::仓库里出现了不该有的文件（只允许 README/LICENSE/assets/docs/screenshots/update.json/version.json/工作流）"
+            echo "$bad"
+            exit 1
+          fi
+          if [ ! -f README.md ]; then echo "::error::缺 README.md"; exit 1; fi
+          echo "仓库面干净：$(find . -path ./.git -prune -o -type f -print | wc -l) 个文件"
