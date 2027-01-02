@@ -10,7 +10,7 @@
       "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
     ],
     "size": 12286464,
-    "sha256": "6e699b49678e570bb74b9aaea0c776b28d818a1f3777fb9bebd234b6b1f9e11e"
+    "sha256": "e3a2fbe9fb81c8df495c196d36e9724353c8f9e1416b101ea2aa6bb4d65c007c"
   },
   "notes": "代码审核与视觉规范整改：自动升级不再被旧清单反向降级（改按发布日期判先后）；D 盘装机副本同步前移到单实例检查之前；换包后清升级缓存；按钮悬停/按下色收进设计令牌、微交互动效 180ms；exe 资源版本统一为 1.1.1。"
 }
