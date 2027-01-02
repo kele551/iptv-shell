@@ -1,7 +1,7 @@
 # IPTV 外壳
 
-![downloads](https://img.shields.io/github/downloads/kele551/iptv-shell/total?style=flat-square&label=downloads&color=blue)
-![浏览量](https://hits.sh/github.com/kele551/iptv-shell.svg?label=%E6%B5%8F%E8%A7%88%E9%87%8F&color=2563eb&style=flat-square)
+<a href="https://github.com/kele551/iptv-shell/releases" title="点击去下载（GitHub 发行版 · 实时）"><img alt="Downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Diptv-shell%26kind%3Ddownloads&style=flat-square" height="30"></a>
+<a href="https://github.com/kele551/iptv-shell" title="浏览量 · GitHub 访问计数 · 实时"><img alt="浏览量" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Diptv-shell%26kind%3Dviews&style=flat-square" height="30"></a>
 ![version](https://img.shields.io/badge/version-1.1.1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 ![lang](https://img.shields.io/badge/Rust-Slint-orange)
