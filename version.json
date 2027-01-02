@@ -1,7 +1,7 @@
 {
   "app": "shell",
   "version": "1.1.1",
-  "released": "2027-01-01",
+  "released": "2027-01-02",
   "release_url": "https://github.com/kele551/iptv-shell/releases/latest",
   "pack": "zip",
   "exe": {
@@ -9,8 +9,8 @@
     "urls": [
       "https://github.com/kele551/iptv-shell/releases/latest/download/iptv-shell-Windows.zip"
     ],
-    "size": 12284928,
-    "sha256": "ee724e295e992e672a834a184a94eeab217dae8f1c8787ebad9a49948a26fc9d"
+    "size": 12286464,
+    "sha256": "6e699b49678e570bb74b9aaea0c776b28d818a1f3777fb9bebd234b6b1f9e11e"
   },
-  "notes": "D 盘装机副本自动同步：程序启动时把 D:\\Program Files 那份换成自身同一份文件，并清掉替换留下的 .old 备份；升级清单只认 raw 一个源，避开 CDN 陈旧缓存；版本号固定 1.1.1 不再迭代。"
+  "notes": "代码审核与视觉规范整改：自动升级不再被旧清单反向降级（改按发布日期判先后）；D 盘装机副本同步前移到单实例检查之前；换包后清升级缓存；按钮悬停/按下色收进设计令牌、微交互动效 180ms；exe 资源版本统一为 1.1.1。"
 }
